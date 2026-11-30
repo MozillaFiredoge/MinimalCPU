@@ -1,0 +1,116 @@
+.DEFAULT_GOAL := rtl-smoke
+.DELETE_ON_ERROR:
+
+BUILD ?= build
+CORE_TOP ?= rv32_core
+CORE_RTL ?= rtl/cpu_types.sv rtl/rv32_decode.sv rtl/rv32_execute.sv rtl/rv32_muldiv.sv rtl/rv32_priv.sv rtl/rv32_sv32.sv rtl/rv32_core.sv
+CROSS ?= riscv64-unknown-elf-
+VERILATOR ?= verilator
+YOSYS ?= yosys
+SV2V ?= $(BUILD)/tools/sv2v
+SV2V_SHA := 552799a1d76cd177b9b4cc63a3e77823a3d2a6eb4ec006569288abeff28e1ff8
+PYTHON ?= python3
+WAIT ?= 0
+OBJ := $(BUILD)/$(CORE_TOP)
+SIM := $(OBJ)/Vdut
+SMOKE := $(BUILD)/smoke.bin
+IMAGE ?= $(SMOKE)
+MAX_CYCLES ?= 100000
+QEMU_IMAGES = $(if $(LINUX_IMAGES),--images "$(LINUX_IMAGES)",--cache "$(BUILD)/linux")
+VFLAGS := --top-module $(CORE_TOP) --prefix Vdut --assert -Wall -Wno-UNUSEDSIGNAL
+
+.PHONY: check rtl-smoke rtl-run traffic-test lint qemu-smoke qemu linux-images synth stage2 isa-test priv-test sv32-test mmu-baseline stage2-reference
+check: rtl-smoke traffic-test qemu-smoke stage2 stage2-reference
+
+$(BUILD):
+	mkdir -p "$@"
+
+$(BUILD)/smoke.o: sw/smoke.S | $(BUILD)
+	$(CROSS)as -march=rv32i -mabi=ilp32 -mno-relax -o "$@" "$<"
+
+$(BUILD)/smoke.elf: $(BUILD)/smoke.o sw/link.ld
+	$(CROSS)ld -m elf32lriscv --no-relax -T sw/link.ld -o "$@" "$<"
+
+$(SMOKE): $(BUILD)/smoke.elf
+	$(CROSS)objcopy -O binary "$<" "$@"
+
+STAGE_TESTS := isa priv sv32 page_retry seq16 alt2
+REFERENCE_TESTS := isa priv-ref sv32-ref page_retry seq16 alt2
+stage_images = $(foreach name,$(1),$(BUILD)/$(name).elf $(BUILD)/$(name).bin)
+$(BUILD)/muldiv_vectors.inc: tests/muldiv_vectors.py | $(BUILD)
+	$(PYTHON) "$<" > "$@"
+
+$(BUILD)/isa.o: $(BUILD)/muldiv_vectors.inc
+$(BUILD)/%.o: sw/%.S sw/test.inc | $(BUILD)
+	$(CROSS)as -march=rv32ima_zicsr_zifencei -mabi=ilp32 -mno-relax -I sw -I "$(BUILD)" -o "$@" "$<"
+$(BUILD)/seq16.o $(BUILD)/alt2.o: sw/sv32_bench.S sw/test.inc | $(BUILD)
+	$(CROSS)as -march=rv32ima_zicsr_zifencei -mabi=ilp32 -mno-relax -I sw \
+	    --defsym PAGE_MASK=$(if $(filter %/seq16.o,$@),15,1) -o "$@" "$<"
+$(BUILD)/%-ref.o: sw/%.S sw/test.inc | $(BUILD)
+	$(CROSS)as -march=rv32ima_zicsr_zifencei -mabi=ilp32 -mno-relax -I sw \
+	    --defsym ARCH_REFERENCE=1 -o "$@" "$<"
+$(BUILD)/%.elf: $(BUILD)/%.o sw/link.ld
+	$(CROSS)ld -m elf32lriscv --no-relax -T sw/link.ld -o "$@" "$<"
+$(BUILD)/%.bin: $(BUILD)/%.elf
+	$(CROSS)objcopy -O binary "$<" "$@"
+
+STAGE_RUN = $(PYTHON) tests/stage2.py --sim "$(SIM)" --build "$(BUILD)" --output "$(OBJ)/stage2" --nm "$(CROSS)nm"
+stage2: $(SIM) $(call stage_images,$(STAGE_TESTS))
+	$(STAGE_RUN) $(STAGE_TESTS)
+isa-test: $(SIM) $(call stage_images,isa)
+	$(STAGE_RUN) isa
+priv-test: $(SIM) $(call stage_images,priv)
+	$(STAGE_RUN) priv
+sv32-test: $(SIM) $(call stage_images,sv32 page_retry)
+	$(STAGE_RUN) sv32 page_retry
+mmu-baseline: $(SIM) $(call stage_images,seq16 alt2)
+	$(STAGE_RUN) seq16 alt2
+stage2-reference: $(SIM) $(call stage_images,$(REFERENCE_TESTS))
+	$(STAGE_RUN) --reference $(REFERENCE_TESTS)
+
+$(SIM): $(CORE_RTL) sim/main.cpp sim/platform.hpp sim/traffic.hpp Makefile | $(BUILD)
+	+$(VERILATOR) $(VFLAGS) --cc --exe --build -j 2 --Mdir "$(OBJ)" \
+	    -CFLAGS "-std=c++17" $(CORE_RTL) "$(abspath sim/main.cpp)"
+
+lint:
+	$(VERILATOR) $(VFLAGS) --lint-only $(CORE_RTL)
+
+rtl-run: $(SIM) $(IMAGE)
+	"$(SIM)" "$(IMAGE)" --wait "$(WAIT)" --max-cycles "$(MAX_CYCLES)" --stats "$(OBJ)/stats.json" --trace "$(OBJ)/retire.csv"
+
+rtl-smoke: $(SIM) $(SMOKE)
+	$(PYTHON) tests/rtl_smoke.py "$(SIM)" "$(SMOKE)" "$(OBJ)/smoke" \
+	    $(if $(filter rv32_core,$(CORE_TOP)),--inorder-baseline)
+
+$(BUILD)/traffic_test: tests/traffic_test.cpp sim/traffic.hpp | $(BUILD)
+	$(CXX) -std=c++17 -Wall -Wextra -Isim "$<" -o "$@"
+
+traffic-test: $(BUILD)/traffic_test
+	"$<"
+
+linux-images:
+	$(PYTHON) tools/linux_images.py "$(BUILD)/linux"
+
+qemu-smoke:
+	$(PYTHON) tools/qemu_linux.py $(QEMU_IMAGES) --smoke --log "$(BUILD)/qemu-serial.log"
+
+qemu:
+	$(PYTHON) tools/qemu_linux.py $(QEMU_IMAGES)
+
+# Optional generic LUT4 baseline. Other hosts may set SV2V to an installed executable.
+$(BUILD)/tools/sv2v-Linux.zip:
+	mkdir -p "$(@D)"
+	@set -eu; archive=$$(mktemp "$(@D)/sv2v-zip.XXXXXX"); trap 'rm -f "$$archive"' EXIT; \
+	  curl -fsSL --retry 2 --retry-all-errors --connect-timeout 15 --max-time 90 \
+	    https://github.com/zachjs/sv2v/releases/download/v0.0.13/sv2v-Linux.zip -o "$$archive"; \
+	  echo "$(SV2V_SHA)  $$archive" | sha256sum -c -; mv "$$archive" "$@"
+
+$(BUILD)/tools/sv2v: $(BUILD)/tools/sv2v-Linux.zip
+	@set -eu; frontend=$$(mktemp "$(@D)/sv2v.XXXXXX"); trap 'rm -f "$$frontend"' EXIT; \
+	  echo "$(SV2V_SHA)  $<" | sha256sum -c -; \
+	  unzip -p "$<" sv2v-Linux/sv2v > "$$frontend"; chmod +x "$$frontend"; mv "$$frontend" "$@"
+
+synth: $(if $(filter $(BUILD)/tools/sv2v,$(SV2V)),$(SV2V))
+	mkdir -p "$(OBJ)/synth"
+	"$(SV2V)" $(CORE_RTL) > "$(OBJ)/synth/core.v"
+	cd "$(OBJ)/synth" && $(YOSYS) -Q -q -l yosys.log -p 'read_verilog core.v; synth -top $(CORE_TOP) -flatten -lut 4; tee -o area.json stat -json'
