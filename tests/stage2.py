@@ -1,4 +1,4 @@
-"""Run self-checking guests and audit physical transactions of the uncached Sv32 baseline."""
+"""Run self-checking guests and audit their architectural and physical traces."""
 import argparse
 from collections import Counter
 import csv
@@ -31,29 +31,35 @@ def symbols(nm, elf):
     return {name: int(addr, 16) for addr, _, name in (row.split() for row in lines if len(row.split()) == 3)}
 
 
-def benchmark(name, sym, bus, counts):
+def benchmark(name, sym, bus, counts, root_cached):
     root = sym["root_pt"]
     leaf = sym["leaf_pt"]
     frames = sym["frames"]
     mask = 15 if name == "seq16" else 1
     order = [i & mask for i in range(16)]
     physical = [(int(r["kind"]), int(r["addr"], 16), int(r["strobes"], 16)) for r in bus]
-    indices = [i for i, txn in enumerate(physical) if txn == (2, root + 256 * 4, 0)]
-    require(len(indices) == 16, f"{name}: missing data root lookups")
-    for i, page in zip(indices, order):
-        require(physical[i + 1:i + 3] == [(2, leaf + page * 4, 0), (1, frames + page * 4096, 0)],
-                f"{name}: incorrect leaf-to-data physical address sequence for page {page}")
+    root_read = (2, root + 256 * 4, 0)
+    indices = [i for i, (kind, addr, strobe) in enumerate(physical)
+               if kind == 1 and frames <= addr < frames + 65536 and strobe == 0]
+    require(len(indices) == len(order), f"{name}: incorrect number of frame loads")
+    for n, (i, page) in enumerate(zip(indices, order)):
+        require(physical[i - 1:i + 1] == [(2, leaf + page * 4, 0), (1, frames + page * 4096, 0)],
+                f"{name}: incorrect physical leaf or data address on load {n}")
+        if not root_cached or n == 0:
+            require(physical[i - 2] == root_read, f"{name}: missing data root read before load {n}")
+    root_reads = physical.count(root_read)
+    require(root_reads == (1 if root_cached else 16), f"{name}: {root_reads} data root reads")
     code_walks = sum(txn == (2, root + 512 * 4, 0) for txn in physical)
     require(code_walks == 129, f"{name}: expected 16 x 8 instructions plus the ECALL fetch")
-    require(counts["ptw_reads"] == 161 and counts["ptw_writes"] == 0, f"{name}: uncached walk totals")
     leaf_reads = sum(k == 2 and leaf <= addr < leaf + 4096 and strobes == 0 for k, addr, strobes in physical)
-    data_loads = sum(k == 1 and frames <= addr < frames + 65536 and strobes == 0 for k, addr, strobes in physical)
-    require(leaf_reads == data_loads == len(indices), f"{name}: extra leaf or data transfer")
-    return dict(counts, code_pte_reads=code_walks, data_root_reads=len(indices), data_leaf_reads=leaf_reads,
-                window_data_loads=data_loads)
+    require(leaf_reads == len(order), f"{name}: extra leaf transfer")
+    require(counts["ptw_reads"] == code_walks + root_reads + leaf_reads and counts["ptw_writes"] == 0,
+            f"{name}: unexpected page-table traffic")
+    return dict(counts, code_pte_reads=code_walks, data_root_reads=root_reads, data_leaf_reads=leaf_reads,
+                window_data_loads=len(indices))
 
 
-def audit(name, counts, bus, traps, commits, sym):
+def audit(name, counts, bus, traps, commits, sym, root_cached):
     kinds = Counter((int(r["kind"]), bool(int(r["strobes"], 16))) for r in bus)
     fields = ["fetch", "data_reads", "data_writes", "ptw_reads", "ptw_writes"]
     checked = [kinds[(0, False)], kinds[(1, False)], kinds[(1, True)], kinds[(2, False)], kinds[(2, True)]]
@@ -107,20 +113,21 @@ def audit(name, counts, bus, traps, commits, sym):
         require(writes == [(0, 0x5b), (4, 0xd7), (8, 0x53), (12, 0x5b)], f"page repair A/D updates: {writes}")
     elif name in ("seq16", "alt2"):
         require(destinations == [(9, "M")], f"{name}: unexpected trap")
-        return benchmark(name, sym, bus, counts)
+        return benchmark(name, sym, bus, counts, root_cached)
     return counts
 
 
-def run_case(args, name, wait, sym):
-    out = args.output / name / f"wait{wait}"
+def run_case(sim, image, output, wait, sym, *, root_cached=False):
+    name = image.stem
+    out = output / name / f"wait{wait}"
     out.mkdir(parents=True, exist_ok=True)
-    guest([args.sim, args.build / f"{name}.bin", "--wait", str(wait), "--max-cycles", "150000",
+    guest([sim, image, "--wait", str(wait), "--max-cycles", "150000",
            "--stats", out / "stats.json", "--bus-trace", out / "bus.csv", "--traps", out / "traps.csv",
            "--trace", out / "retire.csv"], out / "uart.log")
     counts = json.loads((out / "stats.json").read_text())
     commits = read_csv(out / "retire.csv")
     require(counts["retired"] == len(commits), "retirement count differs")
-    record = audit(name, counts, read_csv(out / "bus.csv"), read_csv(out / "traps.csv"), commits, sym)
+    record = audit(name, counts, read_csv(out / "bus.csv"), read_csv(out / "traps.csv"), commits, sym, root_cached)
     print(f"{name:5} PASS  wait={wait} cycles={counts['cycles']} "
           f"retired={counts['retired']} PTW={counts['ptw_reads']}R/{counts['ptw_writes']}W")
     return record, commits
@@ -154,8 +161,9 @@ def main():
     bench = {}
     for name in args.cases:
         sym = symbols(args.nm, args.build / f"{name}.elf")
-        fast, trace0 = run_case(args, name, 0, sym)
-        slow, trace3 = run_case(args, name, 3, sym)
+        image = args.build / f"{name}.bin"
+        fast, trace0 = run_case(args.sim, image, args.output, 0, sym)
+        slow, trace3 = run_case(args.sim, image, args.output, 3, sym)
         if name == "priv":
             # A timer/cycle CSR is expected to return a different value with backpressure.
             require([r["pc"] for r in trace0] == [r["pc"] for r in trace3], "interrupt control flow changed")
@@ -164,8 +172,7 @@ def main():
             transfers = sum(fast[k] for k in ("fetch", "data_reads", "data_writes", "ptw_reads", "ptw_writes"))
             require(slow["cycles"] - fast["cycles"] == transfers * 3, f"{name}: duplicated or missing wait")
         if name in ("seq16", "alt2"):
-            image = (args.build / f"{name}.bin").read_bytes()
-            bench[name] = {"image_sha256": hashlib.sha256(image).hexdigest(), "wait0": fast, "wait3": slow}
+            bench[name] = {"image_sha256": hashlib.sha256(image.read_bytes()).hexdigest(), "wait0": fast, "wait3": slow}
     if len(bench) == 2:
         report = args.output / "uncached-baseline.json"
         report.write_text(json.dumps(bench, indent=2) + "\n")

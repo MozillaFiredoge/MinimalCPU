@@ -8,7 +8,7 @@ module rv32_priv (
     input logic [31:0] cause, epc, tval,
     output cpu_types::priv_t mode, data_mode,
     output logic [31:0] satp, csr_data, return_pc, vector_pc,
-    output logic sum, mxr, illegal, irq_valid, wake,
+    output logic sum, mxr, illegal, irq_valid, wake, translation_flush,
     output logic [4:0] irq_code,
     output logic to_supervisor
 );
@@ -24,6 +24,8 @@ module rv32_priv (
     logic known, writing, counter_allowed;
     assign addr = insn[31:20];
     assign writing = insn[13:12] == 1 || insn[19:15] != 0;
+    // One address space at a time (ASIDLEN=0). Only a committed write/fence can flush.
+    assign translation_flush = retire && (sys == SFENCE || (sys == CSR && writing && addr == 12'h180));
     assign operand = insn[14] ? {27'b0, insn[19:15]} : rs1;
     assign sum = status[18];
     assign mxr = status[19];

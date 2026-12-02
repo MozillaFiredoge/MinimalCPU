@@ -1,5 +1,6 @@
 module rv32_core #(
-    parameter logic [31:0] RESET_PC = 32'h8000_0000
+    parameter logic [31:0] RESET_PC = 32'h8000_0000,
+    parameter bit ROOT_CACHE = 1'b0
 ) (
     input logic clk, reset, msip, mtip, meip, seip,
     input logic [63:0] time_value,
@@ -33,7 +34,7 @@ module rv32_core #(
     logic [4:0] lane_shift, irq_code;
     logic [3:0] store_mask;
     logic flow_taken, sum, mxr, sys_illegal, irq_valid, wake, muldiv_done;
-    logic fetch_inflight, boundary_irq;
+    logic fetch_inflight, boundary_irq, translation_flush;
     logic request, translated, page_fault, walk_fault, walk_valid, walk_write, walk_finish;
     logic memory_write, sc_failed, reservation_valid, bad_alignment, actual_transfer;
 
@@ -48,7 +49,7 @@ module rv32_core #(
                     .time_value, .msip, .mtip, .meip, .seip,
                     .trap(trap_valid), .cause(trap_cause), .epc(pc), .tval(trap_tval),
                     .mode, .data_mode, .satp, .csr_data, .return_pc, .vector_pc,
-                    .sum, .mxr, .illegal(sys_illegal), .irq_valid, .wake, .irq_code,
+                    .sum, .mxr, .illegal(sys_illegal), .irq_valid, .wake, .irq_code, .translation_flush,
                     .to_supervisor(trap_to_s));
 
     assign boundary_irq = state == S_FETCH && !fetch_inflight && irq_valid;
@@ -56,7 +57,8 @@ module rv32_core #(
     assign va = state == S_FETCH ? pc : result;
     assign effective_mode = state == S_FETCH ? mode : data_mode;
     assign memory_write = op.mem inside {STORE, SC, AMO};
-    rv32_sv32 mmu(.clk, .reset, .request, .finish(walk_finish), .va, .satp, .effective_mode,
+    rv32_sv32 #(.ROOT_CACHE(ROOT_CACHE)) mmu(.clk, .reset, .request, .finish(walk_finish),
+                  .flush(translation_flush), .va, .satp, .effective_mode,
                   .execute(state == S_FETCH), .write_access(state == S_MEM && memory_write),
                   .read_access(state == S_MEM && (op.mem inside {LOAD, LR, AMO})), .sum, .mxr,
                   .conditional_store(op.mem == SC), .reservation_valid, .reserved_word,

@@ -13,14 +13,15 @@ PYTHON ?= python3
 WAIT ?= 0
 OBJ := $(BUILD)/$(CORE_TOP)
 SIM := $(OBJ)/Vdut
+ROOT3_SIM := $(OBJ)/root3/Vdut
 SMOKE := $(BUILD)/smoke.bin
 IMAGE ?= $(SMOKE)
 MAX_CYCLES ?= 100000
 QEMU_IMAGES = $(if $(LINUX_IMAGES),--images "$(LINUX_IMAGES)",--cache "$(BUILD)/linux")
 VFLAGS := --top-module $(CORE_TOP) --prefix Vdut --assert -Wall -Wno-UNUSEDSIGNAL
 
-.PHONY: check rtl-smoke rtl-run traffic-test lint qemu-smoke qemu linux-images synth stage2 isa-test priv-test sv32-test mmu-baseline stage2-reference
-check: rtl-smoke traffic-test qemu-smoke stage2 stage2-reference
+.PHONY: check rtl-smoke rtl-run traffic-test lint qemu-smoke qemu linux-images synth synth-root-cache stage2 isa-test priv-test sv32-test mmu-baseline mmu-compare stage2-reference
+check: rtl-smoke traffic-test qemu-smoke stage2 stage2-reference $(if $(filter rv32_core,$(CORE_TOP)),mmu-compare)
 
 $(BUILD):
 	mkdir -p "$@"
@@ -65,11 +66,16 @@ sv32-test: $(SIM) $(call stage_images,sv32 page_retry)
 	$(STAGE_RUN) sv32 page_retry
 mmu-baseline: $(SIM) $(call stage_images,seq16 alt2)
 	$(STAGE_RUN) seq16 alt2
+mmu-compare: $(SIM) $(ROOT3_SIM) $(call stage_images,seq16 alt2 root_cache sv32 page_retry)
+	$(PYTHON) tests/root_cache.py --uncached "$(SIM)" --cached "$(ROOT3_SIM)" \
+	    --build "$(BUILD)" --output "$(OBJ)/mmu-compare" --nm "$(CROSS)nm"
 stage2-reference: $(SIM) $(call stage_images,$(REFERENCE_TESTS))
 	$(STAGE_RUN) --reference $(REFERENCE_TESTS)
 
-$(SIM): $(CORE_RTL) sim/main.cpp sim/platform.hpp sim/traffic.hpp Makefile | $(BUILD)
-	+$(VERILATOR) $(VFLAGS) --cc --exe --build -j 2 --Mdir "$(OBJ)" \
+$(ROOT3_SIM): private CACHE_PARAM := "-GROOT_CACHE=1'b1"
+$(SIM) $(ROOT3_SIM): $(CORE_RTL) sim/main.cpp sim/platform.hpp sim/traffic.hpp Makefile | $(BUILD)
+	mkdir -p "$(@D)"
+	+$(VERILATOR) $(VFLAGS) $(CACHE_PARAM) --cc --exe --build -j 2 --Mdir "$(@D)" \
 	    -CFLAGS "-std=c++17" $(CORE_RTL) "$(abspath sim/main.cpp)"
 
 lint:
@@ -110,7 +116,10 @@ $(BUILD)/tools/sv2v: $(BUILD)/tools/sv2v-Linux.zip
 	  echo "$(SV2V_SHA)  $<" | sha256sum -c -; \
 	  unzip -p "$<" sv2v-Linux/sv2v > "$$frontend"; chmod +x "$$frontend"; mv "$$frontend" "$@"
 
-synth: $(if $(filter $(BUILD)/tools/sv2v,$(SV2V)),$(SV2V))
-	mkdir -p "$(OBJ)/synth"
-	"$(SV2V)" $(CORE_RTL) > "$(OBJ)/synth/core.v"
-	cd "$(OBJ)/synth" && $(YOSYS) -Q -q -l yosys.log -p 'read_verilog core.v; synth -top $(CORE_TOP) -flatten -lut 4; tee -o area.json stat -json'
+synth: private SYNTH_DIR := $(OBJ)/synth
+synth-root-cache: private SYNTH_DIR := $(OBJ)/root3/synth
+synth-root-cache: private SET_CACHE := chparam -set ROOT_CACHE 1 $(CORE_TOP);
+synth synth-root-cache: $(if $(filter $(BUILD)/tools/sv2v,$(SV2V)),$(SV2V))
+	mkdir -p "$(SYNTH_DIR)"
+	"$(SV2V)" $(CORE_RTL) > "$(SYNTH_DIR)/core.v"
+	cd "$(SYNTH_DIR)" && $(YOSYS) -Q -q -l yosys.log -p 'read_verilog core.v; $(SET_CACHE) synth -top $(CORE_TOP) -flatten -lut 4; tee -o area.json stat -json'
