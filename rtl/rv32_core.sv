@@ -1,6 +1,7 @@
 module rv32_core #(
     parameter logic [31:0] RESET_PC = 32'h8000_0000,
-    parameter bit ROOT_CACHE = 1'b0
+    parameter bit ROOT_CACHE = 1'b0,
+    parameter logic [1:0] MMU_POLICY = cpu_types::MMU_UNCACHED
 ) (
     input logic clk, reset, msip, mtip, meip, seip,
     input logic [63:0] time_value,
@@ -57,7 +58,7 @@ module rv32_core #(
     assign va = state == S_FETCH ? pc : result;
     assign effective_mode = state == S_FETCH ? mode : data_mode;
     assign memory_write = op.mem inside {STORE, SC, AMO};
-    rv32_sv32 #(.ROOT_CACHE(ROOT_CACHE)) mmu(.clk, .reset, .request, .finish(walk_finish),
+    rv32_sv32 #(.ROOT_CACHE(ROOT_CACHE), .MMU_POLICY(MMU_POLICY)) mmu(.clk, .reset, .request, .finish(walk_finish),
                   .flush(translation_flush), .va, .satp, .effective_mode,
                   .execute(state == S_FETCH), .write_access(state == S_MEM && memory_write),
                   .read_access(state == S_MEM && (op.mem inside {LOAD, LR, AMO})), .sum, .mxr,

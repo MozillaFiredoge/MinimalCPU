@@ -31,35 +31,55 @@ def symbols(nm, elf):
     return {name: int(addr, 16) for addr, _, name in (row.split() for row in lines if len(row.split()) == 3)}
 
 
-def benchmark(name, sym, bus, counts, root_cached):
-    root = sym["root_pt"]
-    leaf = sym["leaf_pt"]
-    frames = sym["frames"]
-    mask = 15 if name == "seq16" else 1
-    order = [i & mask for i in range(16)]
-    physical = [(int(r["kind"]), int(r["addr"], 16), int(r["strobes"], 16)) for r in bus]
-    root_read = (2, root + 256 * 4, 0)
-    indices = [i for i, (kind, addr, strobe) in enumerate(physical)
-               if kind == 1 and frames <= addr < frames + 65536 and strobe == 0]
-    require(len(indices) == len(order), f"{name}: incorrect number of frame loads")
-    for n, (i, page) in enumerate(zip(indices, order)):
-        require(physical[i - 1:i + 1] == [(2, leaf + page * 4, 0), (1, frames + page * 4096, 0)],
-                f"{name}: incorrect physical leaf or data address on load {n}")
-        if not root_cached or n == 0:
-            require(physical[i - 2] == root_read, f"{name}: missing data root read before load {n}")
-    root_reads = physical.count(root_read)
-    require(root_reads == (1 if root_cached else 16), f"{name}: {root_reads} data root reads")
-    code_walks = sum(txn == (2, root + 512 * 4, 0) for txn in physical)
-    require(code_walks == 129, f"{name}: expected 16 x 8 instructions plus the ECALL fetch")
-    leaf_reads = sum(k == 2 and leaf <= addr < leaf + 4096 and strobes == 0 for k, addr, strobes in physical)
-    require(leaf_reads == len(order), f"{name}: extra leaf transfer")
-    require(counts["ptw_reads"] == code_walks + root_reads + leaf_reads and counts["ptw_writes"] == 0,
-            f"{name}: unexpected page-table traffic")
-    return dict(counts, code_pte_reads=code_walks, data_root_reads=root_reads, data_leaf_reads=leaf_reads,
-                window_data_loads=len(indices))
+BENCHMARK_PAGES = {"seq16": (0, 15), "alt2": (0, 1), "same1": (1, 0)}
 
 
-def audit(name, counts, bus, traps, commits, sym, root_cached):
+def benchmark(name, sym, bus, counts, policy):
+    code_root = sym["root_pt"] + 512 * 4
+    data_root = sym["root_pt"] + 256 * 4
+    leaf, frames = sym["leaf_pt"], sym["frames"]
+    start, end = sym["window_start"], sym["window_end"]
+    first_page, mask = BENCHMARK_PAGES[name]
+    reads = Counter()
+    pending = []
+    fetches = loads = 0
+    for row in bus:
+        kind, addr = int(row["kind"]), int(row["addr"], 16)
+        require(row["error"] == "0", f"{name}: bus error at {addr:#x}")
+        if kind == 2:
+            require(row["strobes"] == "0", f"{name}: unexpected PTE write at {addr:#x}")
+            pending.append(addr)
+            reads[addr] += 1
+            continue
+
+        expected = []
+        if kind == 0 and start <= addr <= end:
+            pc = start + (fetches % 8) * 4 if fetches < 128 else end
+            require(addr == pc, f"{name}: wrong code address on fetch {fetches}")
+            if policy != "tlb2" or fetches == 0:
+                expected = [code_root]
+            fetches += 1
+        elif kind == 1 and row["strobes"] == "0" and frames <= addr < frames + 65536:
+            page = first_page + (loads & mask)
+            require(addr == frames + page * 4096, f"{name}: wrong frame on load {loads}")
+            # Code stays hot in one TLB way. The other holds the preceding data page.
+            if policy != "tlb2" or name != "same1" or loads == 0:
+                if policy != "root3" or loads == 0:
+                    expected.append(data_root)
+                expected.append(leaf + page * 4)
+            loads += 1
+        require(pending == expected, f"{name} {policy} at {addr:#x}: PTEs {pending}, expected {expected}")
+        pending.clear()
+
+    require(not pending and (fetches, loads) == (129, 16), f"{name}: incomplete fetch/load window")
+    leaf_reads = sum(n for addr, n in reads.items() if leaf <= addr < leaf + 4096)
+    require(counts["ptw_reads"] == reads[code_root] + reads[data_root] + leaf_reads
+            and counts["ptw_writes"] == 0, f"{name}: unexpected page-table traffic")
+    return dict(counts, code_pte_reads=reads[code_root], data_root_reads=reads[data_root],
+                data_leaf_reads=leaf_reads, window_data_loads=loads)
+
+
+def audit(name, counts, bus, traps, commits, sym, policy):
     kinds = Counter((int(r["kind"]), bool(int(r["strobes"], 16))) for r in bus)
     fields = ["fetch", "data_reads", "data_writes", "ptw_reads", "ptw_writes"]
     checked = [kinds[(0, False)], kinds[(1, False)], kinds[(1, True)], kinds[(2, False)], kinds[(2, True)]]
@@ -111,13 +131,13 @@ def audit(name, counts, bus, traps, commits, sym, root_cached):
         writes = [(int(r["addr"], 16) - sym["leaf_pt"], int(r["data"], 16) & 0xff) for r in bus
                   if r["kind"] == "2" and r["strobes"] == "f"]
         require(writes == [(0, 0x5b), (4, 0xd7), (8, 0x53), (12, 0x5b)], f"page repair A/D updates: {writes}")
-    elif name in ("seq16", "alt2"):
+    elif name in BENCHMARK_PAGES:
         require(destinations == [(9, "M")], f"{name}: unexpected trap")
-        return benchmark(name, sym, bus, counts, root_cached)
+        return benchmark(name, sym, bus, counts, policy)
     return counts
 
 
-def run_case(sim, image, output, wait, sym, *, root_cached=False):
+def run_case(sim, image, output, wait, sym, *, policy="uncached"):
     name = image.stem
     out = output / name / f"wait{wait}"
     out.mkdir(parents=True, exist_ok=True)
@@ -127,7 +147,7 @@ def run_case(sim, image, output, wait, sym, *, root_cached=False):
     counts = json.loads((out / "stats.json").read_text())
     commits = read_csv(out / "retire.csv")
     require(counts["retired"] == len(commits), "retirement count differs")
-    record = audit(name, counts, read_csv(out / "bus.csv"), read_csv(out / "traps.csv"), commits, sym, root_cached)
+    record = audit(name, counts, read_csv(out / "bus.csv"), read_csv(out / "traps.csv"), commits, sym, policy)
     print(f"{name:5} PASS  wait={wait} cycles={counts['cycles']} "
           f"retired={counts['retired']} PTW={counts['ptw_reads']}R/{counts['ptw_writes']}W")
     return record, commits

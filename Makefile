@@ -3,7 +3,7 @@
 
 BUILD ?= build
 CORE_TOP ?= rv32_core
-CORE_RTL ?= rtl/cpu_types.sv rtl/rv32_decode.sv rtl/rv32_execute.sv rtl/rv32_muldiv.sv rtl/rv32_priv.sv rtl/rv32_sv32.sv rtl/rv32_core.sv
+CORE_RTL ?= rtl/cpu_types.sv rtl/rv32_decode.sv rtl/rv32_execute.sv rtl/rv32_muldiv.sv rtl/rv32_priv.sv rtl/rv32_tlb.sv rtl/rv32_sv32.sv rtl/rv32_core.sv
 CROSS ?= riscv64-unknown-elf-
 VERILATOR ?= verilator
 YOSYS ?= yosys
@@ -14,13 +14,14 @@ WAIT ?= 0
 OBJ := $(BUILD)/$(CORE_TOP)
 SIM := $(OBJ)/Vdut
 ROOT3_SIM := $(OBJ)/root3/Vdut
+TLB2_SIM := $(OBJ)/tlb2/Vdut
 SMOKE := $(BUILD)/smoke.bin
 IMAGE ?= $(SMOKE)
 MAX_CYCLES ?= 100000
 QEMU_IMAGES = $(if $(LINUX_IMAGES),--images "$(LINUX_IMAGES)",--cache "$(BUILD)/linux")
 VFLAGS := --top-module $(CORE_TOP) --prefix Vdut --assert -Wall -Wno-UNUSEDSIGNAL
 
-.PHONY: check rtl-smoke rtl-run traffic-test lint qemu-smoke qemu linux-images synth synth-root-cache stage2 isa-test priv-test sv32-test mmu-baseline mmu-compare stage2-reference
+.PHONY: check rtl-smoke rtl-run traffic-test lint qemu-smoke qemu linux-images synth synth-root-cache synth-tlb stage2 isa-test priv-test sv32-test mmu-baseline mmu-compare stage2-reference
 check: rtl-smoke traffic-test qemu-smoke stage2 stage2-reference $(if $(filter rv32_core,$(CORE_TOP)),mmu-compare)
 
 $(BUILD):
@@ -36,7 +37,7 @@ $(SMOKE): $(BUILD)/smoke.elf
 	$(CROSS)objcopy -O binary "$<" "$@"
 
 STAGE_TESTS := isa priv sv32 page_retry seq16 alt2
-REFERENCE_TESTS := isa priv-ref sv32-ref page_retry seq16 alt2
+REFERENCE_TESTS := isa priv-ref sv32-ref page_retry seq16 alt2 same1 tlb_pages
 stage_images = $(foreach name,$(1),$(BUILD)/$(name).elf $(BUILD)/$(name).bin)
 $(BUILD)/muldiv_vectors.inc: tests/muldiv_vectors.py | $(BUILD)
 	$(PYTHON) "$<" > "$@"
@@ -44,9 +45,12 @@ $(BUILD)/muldiv_vectors.inc: tests/muldiv_vectors.py | $(BUILD)
 $(BUILD)/isa.o: $(BUILD)/muldiv_vectors.inc
 $(BUILD)/%.o: sw/%.S sw/test.inc | $(BUILD)
 	$(CROSS)as -march=rv32ima_zicsr_zifencei -mabi=ilp32 -mno-relax -I sw -I "$(BUILD)" -o "$@" "$<"
-$(BUILD)/seq16.o $(BUILD)/alt2.o: sw/sv32_bench.S sw/test.inc | $(BUILD)
+$(BUILD)/seq16.o: private PAGE_MASK := 15
+$(BUILD)/alt2.o: private PAGE_MASK := 1
+$(BUILD)/same1.o: private PAGE_MASK := 0
+$(BUILD)/seq16.o $(BUILD)/alt2.o $(BUILD)/same1.o: sw/sv32_bench.S sw/test.inc | $(BUILD)
 	$(CROSS)as -march=rv32ima_zicsr_zifencei -mabi=ilp32 -mno-relax -I sw \
-	    --defsym PAGE_MASK=$(if $(filter %/seq16.o,$@),15,1) -o "$@" "$<"
+	    --defsym PAGE_MASK=$(PAGE_MASK) -o "$@" "$<"
 $(BUILD)/%-ref.o: sw/%.S sw/test.inc | $(BUILD)
 	$(CROSS)as -march=rv32ima_zicsr_zifencei -mabi=ilp32 -mno-relax -I sw \
 	    --defsym ARCH_REFERENCE=1 -o "$@" "$<"
@@ -66,14 +70,15 @@ sv32-test: $(SIM) $(call stage_images,sv32 page_retry)
 	$(STAGE_RUN) sv32 page_retry
 mmu-baseline: $(SIM) $(call stage_images,seq16 alt2)
 	$(STAGE_RUN) seq16 alt2
-mmu-compare: $(SIM) $(ROOT3_SIM) $(call stage_images,seq16 alt2 root_cache sv32 page_retry)
-	$(PYTHON) tests/root_cache.py --uncached "$(SIM)" --cached "$(ROOT3_SIM)" \
+mmu-compare: $(SIM) $(ROOT3_SIM) $(TLB2_SIM) $(call stage_images,seq16 alt2 same1 root_cache sv32 page_retry tlb_pages)
+	$(PYTHON) tests/root_cache.py --uncached "$(SIM)" --cached "$(ROOT3_SIM)" --tlb "$(TLB2_SIM)" \
 	    --build "$(BUILD)" --output "$(OBJ)/mmu-compare" --nm "$(CROSS)nm"
 stage2-reference: $(SIM) $(call stage_images,$(REFERENCE_TESTS))
 	$(STAGE_RUN) --reference $(REFERENCE_TESTS)
 
-$(ROOT3_SIM): private CACHE_PARAM := "-GROOT_CACHE=1'b1"
-$(SIM) $(ROOT3_SIM): $(CORE_RTL) sim/main.cpp sim/platform.hpp sim/traffic.hpp Makefile | $(BUILD)
+$(ROOT3_SIM): private CACHE_PARAM := "-GMMU_POLICY=2'd1"
+$(TLB2_SIM): private CACHE_PARAM := "-GMMU_POLICY=2'd2"
+$(SIM) $(ROOT3_SIM) $(TLB2_SIM): $(CORE_RTL) sim/main.cpp sim/platform.hpp sim/traffic.hpp Makefile | $(BUILD)
 	mkdir -p "$(@D)"
 	+$(VERILATOR) $(VFLAGS) $(CACHE_PARAM) --cc --exe --build -j 2 --Mdir "$(@D)" \
 	    -CFLAGS "-std=c++17" $(CORE_RTL) "$(abspath sim/main.cpp)"
@@ -118,8 +123,10 @@ $(BUILD)/tools/sv2v: $(BUILD)/tools/sv2v-Linux.zip
 
 synth: private SYNTH_DIR := $(OBJ)/synth
 synth-root-cache: private SYNTH_DIR := $(OBJ)/root3/synth
-synth-root-cache: private SET_CACHE := chparam -set ROOT_CACHE 1 $(CORE_TOP);
-synth synth-root-cache: $(if $(filter $(BUILD)/tools/sv2v,$(SV2V)),$(SV2V))
+synth-root-cache: private SET_CACHE := chparam -set MMU_POLICY 1 $(CORE_TOP);
+synth-tlb: private SYNTH_DIR := $(OBJ)/tlb2/synth
+synth-tlb: private SET_CACHE := chparam -set MMU_POLICY 2 $(CORE_TOP);
+synth synth-root-cache synth-tlb: $(if $(filter $(BUILD)/tools/sv2v,$(SV2V)),$(SV2V))
 	mkdir -p "$(SYNTH_DIR)"
 	"$(SV2V)" $(CORE_RTL) > "$(SYNTH_DIR)/core.v"
 	cd "$(SYNTH_DIR)" && $(YOSYS) -Q -q -l yosys.log -p 'read_verilog core.v; $(SET_CACHE) synth -top $(CORE_TOP) -flatten -lut 4; tee -o area.json stat -json'

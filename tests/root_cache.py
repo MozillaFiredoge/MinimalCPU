@@ -1,13 +1,14 @@
-"""Compare two elaborations of the core on identical guest images."""
+"""Compare Sv32 translation policies on identical guest images and memory latencies."""
 import argparse
 import hashlib
 import json
 from pathlib import Path
 
 from stage2 import read_csv, require, run_case, symbols
+from tlb_pages import audit_pages
 
 
-def audit_invalidation(bus, sym, cached):
+def audit_invalidation(bus, sym, policy):
     """Check the complete root/leaf/frame address sequence for every translated load."""
     frames, leaves = sym["frames"], sym["leaves"]
     actual = []
@@ -20,25 +21,28 @@ def audit_invalidation(bus, sym, cached):
         elif kind == 1 and row["strobes"] == "0" and frames <= addr < frames + 4 * 4096:
             actual.append((kind, addr))
     identity, rotated, edited = (0, 1, 2, 3), (1, 2, 3, 0), (0, 2, 1, 2)
-    # Each phase names the VPN[1] offsets it loads and the load positions that must miss.
+    # Each phase starts cold. The last two columns give root3 FIFO and tlb2 LRU miss positions.
     phases = [
-        ("fifo", "root_a", identity, [0, 1, 2, 0, 3, 1, 2, 0], {0, 1, 2, 4, 7}),
-        ("satp_a_to_b", "root_b", rotated, [3, 0, 2, 3], {0, 1, 2}),
-        ("sfence_after_edits", "root_b", edited, [3, 0, 2, 0], {0, 1, 2}),
-        ("sfence_by_va", "root_b", edited, [0, 0, 2], {0, 2}),
-        ("satp_b_to_a", "root_a", identity, [2, 2], {0}),
+        ("fifo", "root_a", identity, [0, 1, 2, 0, 3, 1, 2, 0], {0, 1, 2, 4, 7}, set(range(8))),
+        ("satp_a_to_b", "root_b", rotated, [3, 0, 2, 3], {0, 1, 2}, set(range(4))),
+        ("sfence_after_edits", "root_b", edited, [3, 0, 2, 0], {0, 1, 2}, {0, 1, 2}),
+        ("sfence_by_va", "root_b", edited, [0, 0, 2], {0, 2}, {0, 2}),
+        ("satp_b_to_a", "root_a", identity, [2, 2], {0}, {0}),
     ]
     cursor = 0
     reads = {}
-    for phase, root, mapping, visits, misses in phases:
+    for phase, root, mapping, visits, root3_misses, tlb_misses in phases:
         reads[phase] = 0
         for i, vpn in enumerate(visits):
             frame = mapping[vpn]
             expected = []
-            if not cached or i in misses:
+            leaf_read = policy != "tlb2" or i in tlb_misses
+            if leaf_read and (policy != "root3" or i in root3_misses):
                 expected.append((2, sym[root] + (256 + vpn) * 4))
                 reads[phase] += 1
-            expected.extend([(2, leaves + frame * 4096), (1, frames + frame * 4096)])
+            if leaf_read:
+                expected.append((2, leaves + frame * 4096))
+            expected.append((1, frames + frame * 4096))
             observed = actual[cursor:cursor + len(expected)]
             require(observed == expected, f"{phase} load {i}: expected {expected}, observed {observed}")
             cursor += len(expected)
@@ -46,23 +50,25 @@ def audit_invalidation(bus, sym, cached):
     return reads
 
 
-def compare_case(args, name):
+def compare_case(args, name, configurations):
     sym = symbols(args.nm, args.build / f"{name}.elf")
     image = args.build / f"{name}.bin"
     result = {"image_sha256": hashlib.sha256(image.read_bytes()).hexdigest()}
     reference = None
-    for config, sim in (("uncached", args.uncached), ("root3", args.cached)):
+    for config, sim in configurations:
         result[config] = {}
-        cached = config == "root3"
         for wait in (0, 3):
-            counts, commits = run_case(sim, image, args.output / config, wait, sym, root_cached=cached)
+            counts, commits = run_case(sim, image, args.output / config, wait, sym, policy=config)
             out = args.output / config / name / f"wait{wait}"
             bus = read_csv(out / "bus.csv")
-            traps = [(r["epc"], r["cause"], r["tval"], r["target"]) for r in read_csv(out / "traps.csv")]
+            trap_rows = read_csv(out / "traps.csv")
+            traps = [(r["epc"], r["cause"], r["tval"], r["target"]) for r in trap_rows]
             transfers = [(r["kind"], r["addr"], r["strobes"], r["data"], r["error"]) for r in bus if r["kind"] != "2"]
             if name == "root_cache":
                 require(not traps, "unexpected exception in root-cache invalidation test")
-                counts["root_reads_by_phase"] = audit_invalidation(bus, sym, cached)
+                counts["root_reads_by_phase"] = audit_invalidation(bus, sym, config)
+            if name == "tlb_pages":
+                audit_pages(bus, trap_rows, sym, config)
             if reference is None:
                 reference = commits, traps, transfers
                 result["retire_sha256"] = hashlib.sha256((out / "retire.csv").read_bytes()).hexdigest()
@@ -74,8 +80,8 @@ def compare_case(args, name):
         fast, slow = result[config]["wait0"], result[config]["wait3"]
         transactions = sum(fast[k] for k in ("fetch", "data_reads", "data_writes", "ptw_reads", "ptw_writes"))
         require(slow["cycles"] - fast["cycles"] == 3 * transactions, f"{name} {config}: incorrect wait cycles")
-    base, root3 = result["uncached"]["wait0"], result["root3"]["wait0"]
-    print(f"{name}  PTW reads {base['ptw_reads']} -> {root3['ptw_reads']}  identical retirement across both cores and waits")
+    reads = " -> ".join(str(result[config]["wait0"]["ptw_reads"]) for config, _ in configurations)
+    print(f"{name}  PTW reads {reads}  identical retirement across configurations and waits")
     return result
 
 
@@ -83,10 +89,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("uncached", "cached", "build", "output"):
         parser.add_argument(f"--{name}", type=Path, required=True)
+    parser.add_argument("--tlb", type=Path)
     parser.add_argument("--nm", required=True)
     args = parser.parse_args()
-    cases = ("seq16", "alt2", "root_cache", "sv32", "page_retry")
-    results = {name: compare_case(args, name) for name in cases}
+    configurations = [("uncached", args.uncached), ("root3", args.cached)]
+    cases = ["seq16", "alt2", "root_cache", "sv32", "page_retry"]
+    if args.tlb:
+        configurations.append(("tlb2", args.tlb))
+        cases += ["same1", "tlb_pages"]
+    results = {name: compare_case(args, name, configurations) for name in cases}
     report = args.output / "comparison.json"
     report.write_text(json.dumps(results, indent=2) + "\n")
     print(f"Comparison report: {report}")

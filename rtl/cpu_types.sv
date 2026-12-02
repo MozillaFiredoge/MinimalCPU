@@ -4,6 +4,8 @@ package cpu_types;
         FETCH, DATA, PAGE_TABLE
     } access_kind_t /* verilator public */;
 
+    typedef enum logic [1:0] { MMU_UNCACHED, MMU_ROOT3, MMU_TLB2 } mmu_policy_t;
+
     typedef enum logic [3:0] {
         ADD, SUB, SLL, SLT, SLTU, XOR_OP, SRL, SRA, OR_OP, AND_OP
     } alu_t;

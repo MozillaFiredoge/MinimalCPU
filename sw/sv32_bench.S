@@ -34,7 +34,11 @@ _start:
     csrw mstatus, t0
     la t0, window_start
     csrw mepc, t0
+    .if PAGE_MASK == 0
+    li s0, 0x40001000          # Repeating page 1 gives a nonzero checksum.
+    .else
     li s0, 0x40000000
+    .endif
     li s1, 0
     li s2, 16
     li s3, 0
@@ -61,8 +65,10 @@ machine_return:
     bne t0, t1, fail
     .if PAGE_MASK == 15
     expect s3, 120
-    .else
+    .elseif PAGE_MASK == 1
     expect s3, 8
+    .else
+    expect s3, 16
     .endif
     j pass
     report_routines
