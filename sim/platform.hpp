@@ -1,5 +1,6 @@
 #pragma once
 #include "traffic.hpp"
+#include "uart.hpp"
 #include <cstdint>
 #include <fstream>
 #include <iostream>
@@ -13,9 +14,10 @@ struct Request {
     std::uint32_t wdata;
     unsigned strobes;
     bool atomic;
+    unsigned read_lanes;
 
     bool matches(const Request& other) const {
-        return kind == other.kind && addr == other.addr && strobes == other.strobes && atomic == other.atomic &&
+        return kind == other.kind && addr == other.addr && strobes == other.strobes && read_lanes == other.read_lanes && atomic == other.atomic &&
                (strobes == 0 || wdata == other.wdata);
     }
 };
@@ -28,13 +30,22 @@ struct Response {
 class Platform {
 public:
     explicit Platform(const std::string& image) : ram(128 * 1024 * 1024) {
+        load(ram_base, image);
+    }
+    void load(std::uint64_t address, const std::string& image) {
         std::ifstream file(image, std::ios::binary | std::ios::ate);
         const auto length = file.tellg();
-        if (length <= 0 || length > static_cast<std::streamoff>(ram.size()))
-            throw std::runtime_error("missing, empty or oversized flat image: " + image);
+        const auto offset = address - ram_base;
+        if (length <= 0 || offset >= ram.size() || std::uint64_t(length) > ram.size() - offset)
+            throw std::runtime_error("missing, empty or out-of-RAM image: " + image);
+        const auto end = offset + std::uint64_t(length);
+        for (const auto& range : loaded)
+            if (offset < range.second && range.first < end)
+                throw std::runtime_error("overlapping RAM image: " + image);
         file.seekg(0);
-        if (!file.read(reinterpret_cast<char*>(ram.data()), length))
-            throw std::runtime_error("could not read " + image);
+        if (!file.read(reinterpret_cast<char*>(ram.data() + offset), length))
+            throw std::runtime_error("short image read: " + image);
+        loaded.emplace_back(offset, end);
     }
 
     // Invoked exactly once for an accepted physical transfer.
@@ -63,19 +74,16 @@ public:
             return timer_word(req, time);
         if (req.addr >= plic && req.addr < plic + 0x400000)
             return plic_word(req);
-        if (req.addr == uart && req.strobes == 1) {
-            std::cout.put(static_cast<char>(req.wdata & 0xff)).flush();
+        if (req.addr == uart || req.addr == uart + 4) {
+            std::uint32_t value = 0;
+            for (unsigned lane = 0; lane < 4; ++lane) {
+                const unsigned reg = unsigned(req.addr - uart) + lane;
+                if (req.strobes & (1u << lane)) console.write(reg, req.wdata >> (8 * lane));
+                else if (req.read_lanes & (1u << lane)) value |= std::uint32_t(console.read(reg)) << (8 * lane);
+            }
             latch_uart_irq();
-            return {};
+            return {value, false};
         }
-        if (req.addr == uart && req.strobes == 2) {
-            tx_irq_enabled = (req.wdata & 0x200) != 0;
-            latch_uart_irq();
-            return {};
-        }
-        if (req.addr == uart && !req.strobes)
-            return {(tx_irq_enabled ? 0x200u : 0u) | (tx_irq_enabled ? 2u : 1u) << 16, false};
-        if (req.addr == uart + 4 && !req.strobes) return {0x6000, false}; // LSR.THRE | TEMT
         if (req.addr == finisher && req.strobes == 15) {
             finished = true;
             passed = req.wdata == 0x5555;
@@ -84,6 +92,8 @@ public:
         return {0, true};
     }
 
+    Uart console;
+    void receive(char byte) { console.receive(byte); latch_uart_irq(); }
     bool finished = false, passed = false;
     bool software_interrupt = false;
     std::uint64_t time = 0, timer_compare = UINT64_MAX;
@@ -95,10 +105,10 @@ private:
     // QEMU virt: UART source 10, hart 0 contexts M (0) and S (1).
     static constexpr std::uint32_t plic = 0x0c000000, source_mask = 1u << 10;
     unsigned priority = 0, threshold[2]{};
-    bool enabled[2]{}, source_pending = false, in_service = false, tx_irq_enabled = false;
+    bool enabled[2]{}, source_pending = false, in_service = false;
 
     void latch_uart_irq() {
-        if (tx_irq_enabled && !in_service) source_pending = true;
+        if (console.irq() && !in_service) source_pending = true;
     }
 
     Response plic_word(const Request& req) {
@@ -147,4 +157,5 @@ private:
     static constexpr std::uint32_t uart = 0x10000000;
     static constexpr std::uint32_t finisher = 0x00100000;
     std::vector<std::uint8_t> ram;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> loaded;
 };

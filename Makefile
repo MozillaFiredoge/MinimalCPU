@@ -22,7 +22,7 @@ QEMU_IMAGES = $(if $(LINUX_IMAGES),--images "$(LINUX_IMAGES)",--cache "$(BUILD)/
 VFLAGS := --top-module $(CORE_TOP) --prefix Vdut --assert -Wall -Wno-UNUSEDSIGNAL
 
 .PHONY: check rtl-smoke rtl-run traffic-test lint qemu-smoke qemu linux-images synth synth-root-cache synth-tlb stage2 isa-test priv-test sv32-test mmu-baseline mmu-compare stage2-reference
-check: rtl-smoke traffic-test qemu-smoke stage2 stage2-reference $(if $(filter rv32_core,$(CORE_TOP)),mmu-compare)
+check: rtl-smoke traffic-test qemu-smoke stage2 stage2-reference $(if $(filter rv32_core,$(CORE_TOP)),mmu-compare rtl-linux-earlycon)
 
 $(BUILD):
 	mkdir -p "$@"
@@ -78,7 +78,7 @@ stage2-reference: $(SIM) $(call stage_images,$(REFERENCE_TESTS))
 
 $(ROOT3_SIM): private CACHE_PARAM := "-GMMU_POLICY=2'd1"
 $(TLB2_SIM): private CACHE_PARAM := "-GMMU_POLICY=2'd2"
-$(SIM) $(ROOT3_SIM) $(TLB2_SIM): $(CORE_RTL) sim/main.cpp sim/platform.hpp sim/traffic.hpp Makefile | $(BUILD)
+$(SIM) $(ROOT3_SIM) $(TLB2_SIM): $(CORE_RTL) sim/main.cpp sim/platform.hpp sim/uart.hpp sim/traffic.hpp Makefile | $(BUILD)
 	mkdir -p "$(@D)"
 	+$(VERILATOR) $(VFLAGS) $(CACHE_PARAM) --cc --exe --build -j 2 --Mdir "$(@D)" \
 	    -CFLAGS "-std=c++17" $(CORE_RTL) "$(abspath sim/main.cpp)"
@@ -107,6 +107,11 @@ qemu-smoke:
 
 qemu:
 	$(PYTHON) tools/qemu_linux.py $(QEMU_IMAGES)
+
+.PHONY: rtl-linux-earlycon
+rtl-linux-earlycon: $(TLB2_SIM)
+	$(PYTHON) tools/rtl_linux.py --sim "$(TLB2_SIM)" --output "$(OBJ)/linux-earlycon" \
+	    --cross "$(CROSS)" $(QEMU_IMAGES)
 
 # Optional generic LUT4 baseline. Other hosts may set SV2V to an installed executable.
 $(BUILD)/tools/sv2v-Linux.zip:

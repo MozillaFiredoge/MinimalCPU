@@ -5,7 +5,7 @@ MinimalCPU 是一颗用 SystemVerilog 编写的 32 位 RISC-V 多周期顺序核
 **如果地址翻译缓存只有 16 字节，记住什么最划算？** 默认的 Sv32 遍历器每次都从根页表读起。两种缓存各用 101 位，一种记住 3 个下级页表的位置，另一种记住 2 个完整的地址翻译。用同一份程序运行三种配置，可以在物理总线上逐笔看到它们各自省下了哪些读。
 
 - **自研核在 Verilator 上运行裸机程序。** 已跑通整数乘除、原子指令、M/S/U 特权态和中断。U 态程序缺页时，S 态处理程序可以修复页表并返回原指令继续执行。
-- **Linux 在 QEMU 上启动到 BusyBox shell。** 这条路径用于验证固件、内核和根文件系统，给后续自研核启动 Linux 提供软件参照。
+- **自研 RV32 核在 Verilator 中启动到 Linux 早期串口。** `make rtl-linux-earlycon` 从复位运行 OpenSBI，进入 S 态 Linux，核对串口版本行及硬件页表读数。QEMU 提供可交互的 BusyBox shell 作软件参照。
 
 ## 跑一次 MMU 实验
 
@@ -65,6 +65,7 @@ TLB 命中时按本次访问的特权态、SUM、MXR 和取指／读／写类型
 | 想验证什么 | 在仓库根目录运行 |
 | --- | --- |
 | 看自研核从串口打印 `PASS` | `make rtl-smoke` |
+| 看自研 RV32 核输出第一条 Linux 内核日志 | `make rtl-linux-earlycon`（额外依赖 `device-tree-compiler`） |
 | 看 U 态缺页，S 态修复后重试 | `make sv32-test` |
 | 比较三种配置的页表流量、失效与架构轨迹 | `make mmu-compare` |
 | 启动交互式 Linux | `make qemu`，依次按 Ctrl+A、X 退出 |

@@ -1,0 +1,68 @@
+/dts-v1/;
+
+/ {
+    #address-cells = <2>;
+    #size-cells = <2>;
+    compatible = "minimalcpu,sim";
+    model = "MinimalCPU Verilator";
+
+    chosen {
+        stdout-path = "/soc/serial@10000000";
+        bootargs = "earlycon=sbi console=ttyS0,115200 rdinit=/init nokaslr";
+        linux,initrd-start = <0 @INITRD@>;
+        linux,initrd-end = <0 @INITRD_END@>;
+    };
+    memory@80000000 {
+        device_type = "memory";
+        reg = <0 0x80000000 0 0x08000000>;
+    };
+    cpus {
+        #address-cells = <1>;
+        #size-cells = <0>;
+        timebase-frequency = <10000000>;
+        cpu@0 {
+            device_type = "cpu";
+            compatible = "riscv";
+            reg = <0>;
+            status = "okay";
+            riscv,isa = "rv@XLEN@ima_zicntr_zicsr_zifencei";
+            riscv,isa-base = "rv@XLEN@i";
+            riscv,isa-extensions = "i", "m", "a", "zicntr", "zicsr", "zifencei";
+            mmu-type = "riscv,@PAGING@";
+            intc: interrupt-controller {
+                compatible = "riscv,cpu-intc";
+                interrupt-controller;
+                #address-cells = <0>;
+                #interrupt-cells = <1>;
+            };
+        };
+    };
+    soc {
+        compatible = "simple-bus";
+        #address-cells = <2>;
+        #size-cells = <2>;
+        ranges;
+        clint@2000000 {
+            compatible = "riscv,clint0";
+            reg = <0 0x02000000 0 0x10000>;
+            interrupts-extended = <&intc 3 &intc 7>;
+        };
+        plic: interrupt-controller@c000000 {
+            compatible = "riscv,plic0";
+            reg = <0 0x0c000000 0 0x400000>;
+            interrupt-controller;
+            #address-cells = <0>;
+            #interrupt-cells = <1>;
+            interrupts-extended = <&intc 11 &intc 9>;
+            riscv,ndev = <10>;
+        };
+        serial@10000000 {
+            compatible = "ns16550a";
+            reg = <0 0x10000000 0 0x100>;
+            clock-frequency = <3686400>;
+            current-speed = <115200>;
+            interrupt-parent = <&plic>;
+            interrupts = <10>;
+        };
+    };
+};

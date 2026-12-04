@@ -3,7 +3,9 @@
 #include "platform.hpp"
 #include <charconv>
 #include <optional>
+#include <poll.h>
 #include <string_view>
+#include <unistd.h>
 
 // Keep the monitor usable independently of Verilator and check its wire encoding at build time.
 static_assert(unsigned(Origin::Fetch) == Vdut_cpu_types::FETCH);
@@ -11,15 +13,18 @@ static_assert(unsigned(Origin::Data) == Vdut_cpu_types::DATA);
 static_assert(unsigned(Origin::PageTable) == Vdut_cpu_types::PAGE_TABLE);
 
 struct Options {
-    std::string image, stats, trace, bus_trace, traps;
-    bool stop_on_trap = false;
+    std::string image, stats, trace, bus_trace, traps, until_line;
+    std::vector<std::pair<std::uint64_t, std::string>> loads;
+    bool stop_on_trap = false, uart_stdin = false;
     std::uint64_t wait = 0, max_cycles = 100000;
 };
 
 static std::uint64_t number(std::string_view text) {
     std::uint64_t value = 0;
     auto end = text.data() + text.size();
-    const auto parsed = std::from_chars(text.data(), end, value);
+    int base = 10;
+    if (text.substr(0, 2) == "0x") { text.remove_prefix(2); base = 16; }
+    const auto parsed = std::from_chars(text.data(), end, value, base);
     if (parsed.ec != std::errc{} || parsed.ptr != end)
         throw std::invalid_argument("invalid unsigned number: " + std::string(text));
     return value;
@@ -28,12 +33,14 @@ static std::uint64_t number(std::string_view text) {
 static Options parse(int argc, char** argv) {
     if (argc < 2) throw std::invalid_argument(
         "usage: Vdut IMAGE [--wait N] [--max-cycles N] [--stats FILE] [--trace FILE] "
-        "[--bus-trace FILE] [--traps FILE] [--stop-on-trap]");
+        "[--bus-trace FILE] [--traps FILE] [--stop-on-trap] [--load ADDRESS FILE] "
+        "[--until-uart-line TEXT] [--uart-stdin]");
     Options opt;
     opt.image = argv[1];
     for (int i = 2; i < argc; ++i) {
         const std::string key = argv[i];
         if (key == "--stop-on-trap") { opt.stop_on_trap = true; continue; }
+        if (key == "--uart-stdin") { opt.uart_stdin = true; continue; }
         if (i + 1 == argc) throw std::invalid_argument("missing value for " + key);
         const std::string value = argv[++i];
         if (key == "--wait") opt.wait = number(value);
@@ -42,6 +49,8 @@ static Options parse(int argc, char** argv) {
         else if (key == "--trace") opt.trace = value;
         else if (key == "--bus-trace") opt.bus_trace = value;
         else if (key == "--traps") opt.traps = value;
+        else if (key == "--until-uart-line") opt.until_line = value;
+        else if (key == "--load" && i + 1 < argc) opt.loads.emplace_back(number(value), argv[++i]);
         else throw std::invalid_argument("unknown argument: " + key);
     }
     return opt;
@@ -56,6 +65,9 @@ static std::ofstream output(const std::string& path) {
 
 static int run(const Options& opt) {
     Platform platform(opt.image);
+    for (const auto& load : opt.loads) platform.load(load.first, load.second);
+    platform.console.until_line = opt.until_line;
+    bool input_open = opt.uart_stdin;
     Traffic counts;
     VerilatedContext context;
     Vdut cpu(&context);
@@ -89,7 +101,16 @@ static int run(const Options& opt) {
     std::uint64_t waits = 0;
     struct Fault { std::uint32_t pc, insn, cause, tval; };
     std::optional<Fault> stopped;
-    while (!platform.finished && counts.cycles < opt.max_cycles) {
+    while (!platform.finished && !platform.console.matched && counts.cycles < opt.max_cycles) {
+        if (input_open && (counts.cycles & 4095) == 0) {
+            pollfd input{STDIN_FILENO, POLLIN, 0};
+            if (poll(&input, 1, 0) > 0) {
+                char bytes[128];
+                const auto n = read(STDIN_FILENO, bytes, sizeof(bytes));
+                if (n <= 0) input_open = false;
+                for (decltype(+n) i = 0; i < n; ++i) platform.receive(bytes[i]);
+            }
+        }
         cpu.clk = 0;
         cpu.time_value = platform.time;
         cpu.msip = platform.software_interrupt;
@@ -101,7 +122,7 @@ static int run(const Options& opt) {
         cpu.bus_rdata = 0;
         cpu.eval();
         const Request req{static_cast<Origin>(cpu.bus_kind), cpu.bus_addr, cpu.bus_wdata, cpu.bus_wstrb,
-                          bool(cpu.bus_atomic)};
+                          bool(cpu.bus_atomic), cpu.bus_rstrb};
         if (stalled && (!cpu.bus_valid || !req.matches(*stalled)))
             throw std::logic_error("physical request changed while stalled");
         if (cpu.bus_valid) {
@@ -150,7 +171,7 @@ static int run(const Options& opt) {
         stats.close();
     }
     if (trace.is_open()) trace.close();
-    if (platform.passed) return 0;
+    if (platform.passed || platform.console.matched) return 0;
     if (stopped) {
         std::cerr << "CPU fault at PC=0x" << std::hex << stopped->pc << " cause=0x" << stopped->cause
                   << " tval=0x" << stopped->tval;

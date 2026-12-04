@@ -10,7 +10,7 @@ module rv32_core #(
     output cpu_types::access_kind_t bus_kind,
     output logic [33:0] bus_addr,
     output logic [31:0] bus_wdata,
-    output logic [3:0] bus_wstrb,
+    output logic [3:0] bus_wstrb, bus_rstrb,
     input logic [31:0] bus_rdata,
     output logic retire_valid,
     output logic [31:0] retire_pc, retire_insn, retire_next_pc, retire_wdata,
@@ -104,6 +104,9 @@ module rv32_core #(
     assign bad_alignment = (op.size_log2 == 1 && result[0]) ||
                            (op.size_log2 == 2 && result[1:0] != 0);
     assign bus_valid = !reset && (walk_valid || actual_transfer);
+    // MMIO reads can have side effects on individual byte registers.
+    assign bus_rstrb = bus_wstrb != 0 ? 0 :
+                       (walk_valid || state == S_FETCH ? 4'hf : store_mask << result[1:0]);
     assign bus_atomic = !walk_valid && ((state == S_MEM && (op.mem inside {LR, SC, AMO})) ||
                                        state == S_AMO_WRITE);
     always_comb begin
