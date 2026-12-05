@@ -1,12 +1,14 @@
 """Boot Linux on the RTL hart using OpenSBI, a matching device tree and initramfs."""
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
 
 from linux_images import prepare
+from qemu_linux import shell_marker, smoke
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -22,8 +24,11 @@ def main():
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--images", type=Path)
     source.add_argument("--cache", type=Path)
-    parser.add_argument("--interactive", action="store_true")
-    parser.add_argument("--max-cycles", type=int, default=500_000_000)
+    goal = parser.add_mutually_exclusive_group()
+    goal.add_argument("--interactive", action="store_true")
+    goal.add_argument("--smoke", action="store_true", help="run a command through the guest shell")
+    parser.add_argument("--timeout", type=int, default=300, help="shell probe wall-clock limit in seconds")
+    parser.add_argument("--max-cycles", type=int, help="maximum simulated cycles (500M for automated boots)")
     args = parser.parse_args()
     images = args.images or args.cache
     if args.cache:
@@ -55,23 +60,28 @@ def main():
     subprocess.run([args.cross + "ld", "-m", emulation, "--no-relax", "-T", ROOT / "sw/link.ld",
                     "-o", elf, obj], check=True)
     subprocess.run([args.cross + "objcopy", "-O", "binary", elf, entry], check=True)
-    command = [args.sim, entry, "--max-cycles", str(args.max_cycles), "--stats", stats]
+    limit = args.max_cycles if args.max_cycles is not None else ((1 << 64) - 1 if args.interactive else 500_000_000)
+    command = [args.sim, entry, "--max-cycles", str(limit), "--stats", stats]
     for address, path in ((FW, fw), (KERNEL, kernel), (INITRD, initrd), (DTB, dtb)):
         command += ["--load", hex(address), path]
     if args.interactive:
-        subprocess.run(command + ["--uart-stdin"], check=True)
-        return
+        os.execv(args.sim, command + ["--uart-stdin"])
     log = out / "uart.log"
-    with log.open("wb") as stream:
-        result = subprocess.run(command + ["--until-uart-line", "Linux version "], stdout=stream)
+    if args.smoke:
+        smoke(command + ["--uart-stdin", "--until-uart-line", shell_marker(args.xlen)], log,
+              args.timeout, args.xlen, exits_on_reply=True)
+    else:
+        with log.open("wb") as stream:
+            subprocess.run(command + ["--until-uart-line", "Linux version "], stdout=stream, check=True)
     serial = log.read_bytes()
-    sys.stdout.buffer.write(serial)
-    result.check_returncode()
+    if not args.smoke:
+        sys.stdout.buffer.write(serial)
     banner = re.search(rb"(?m)^\[\s*\d+\.\d+\] (Linux version [^\r\n]+)\r?$", serial)
     counts = json.loads(stats.read_text())
     if not banner or banner[1] not in kernel_bytes or not counts["ptw_reads"]:
         raise SystemExit(f"missing guest kernel banner or hardware page-table reads; see {log}")
-    print(f"RV{args.xlen} Linux early console verified at cycle {counts['cycles']} "
+    stage = "shell" if args.smoke else "early console"
+    print(f"RV{args.xlen} Linux {stage} verified at cycle {counts['cycles']} "
           f"with {counts['ptw_reads']} physical PTE reads")
 
 

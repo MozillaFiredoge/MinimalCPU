@@ -32,6 +32,7 @@ package cpu_types;
         logic [1:0] size_log2;
         logic load_unsigned;
         logic muldiv;
+        logic word_op;
         system_t sys;
     } decoded_t;
 endpackage

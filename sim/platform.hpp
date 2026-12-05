@@ -11,7 +11,7 @@
 struct Request {
     Origin kind;
     std::uint64_t addr;
-    std::uint32_t wdata;
+    std::uint64_t wdata;
     unsigned strobes;
     bool atomic;
     unsigned read_lanes;
@@ -23,13 +23,13 @@ struct Request {
 };
 
 struct Response {
-    std::uint32_t data = 0;
+    std::uint64_t data = 0;
     bool error = false;
 };
 
 class Platform {
 public:
-    explicit Platform(const std::string& image) : ram(128 * 1024 * 1024) {
+    explicit Platform(const std::string& image, unsigned beat_bytes = 4) : bytes(beat_bytes), ram(128 * 1024 * 1024) {
         load(ram_base, image);
     }
     void load(std::uint64_t address, const std::string& image) {
@@ -50,12 +50,12 @@ public:
 
     // Invoked exactly once for an accepted physical transfer.
     Response transfer(const Request& req) {
-        if (req.addr & 3) return {0, true};
+        if (req.addr & (bytes - 1)) return {0, true};
         const std::uint64_t offset = req.addr - ram_base;
         if (offset < ram.size()) {
-            std::uint32_t value = 0;
-            for (unsigned lane = 0; lane < 4; ++lane) {
-                value |= std::uint32_t(ram[offset + lane]) << (8 * lane);
+            std::uint64_t value = 0;
+            for (unsigned lane = 0; lane < bytes; ++lane) {
+                value |= std::uint64_t(ram[offset + lane]) << (8 * lane);
                 if (req.strobes & (1u << lane))
                     ram[offset + lane] = static_cast<std::uint8_t>(req.wdata >> (8 * lane));
             }
@@ -64,6 +64,29 @@ public:
         // Page-table and atomic accesses require normal RAM on this single-master platform.
         if (req.kind == Origin::PageTable || req.atomic || req.kind == Origin::Fetch)
             return {0, true};
+        std::uint64_t data = 0;
+        for (unsigned offset_bytes = 0; offset_bytes < bytes; offset_bytes += 4) {
+            const unsigned w = (req.strobes >> offset_bytes) & 15, r = (req.read_lanes >> offset_bytes) & 15;
+            if (!(w || r)) continue;
+            const Response part = device_word({req.kind, req.addr + offset_bytes, std::uint32_t(req.wdata >> (8 * offset_bytes)),
+                                               w, req.atomic, r});
+            if (part.error) return part;
+            data |= part.data << (8 * offset_bytes);
+        }
+        return {data, false};
+    }
+
+    Uart console;
+    void receive(char byte) { console.receive(byte); latch_uart_irq(); }
+    bool finished = false, passed = false;
+    bool software_interrupt = false;
+    std::uint64_t time = 0, timer_compare = UINT64_MAX;
+    bool external_irq(unsigned context) const {
+        return source_pending && enabled[context] && priority > threshold[context];
+    }
+
+private:
+    Response device_word(const Request& req) {
         if (req.addr == 0x02000000 && (req.strobes == 0 || req.strobes == 15)) {
             if (req.strobes) software_interrupt = (req.wdata & 1) != 0;
             return {software_interrupt, false};
@@ -92,16 +115,6 @@ public:
         return {0, true};
     }
 
-    Uart console;
-    void receive(char byte) { console.receive(byte); latch_uart_irq(); }
-    bool finished = false, passed = false;
-    bool software_interrupt = false;
-    std::uint64_t time = 0, timer_compare = UINT64_MAX;
-    bool external_irq(unsigned context) const {
-        return source_pending && enabled[context] && priority > threshold[context];
-    }
-
-private:
     // QEMU virt: UART source 10, hart 0 contexts M (0) and S (1).
     static constexpr std::uint32_t plic = 0x0c000000, source_mask = 1u << 10;
     unsigned priority = 0, threshold[2]{};
@@ -156,6 +169,7 @@ private:
     static constexpr std::uint32_t ram_base = 0x80000000;
     static constexpr std::uint32_t uart = 0x10000000;
     static constexpr std::uint32_t finisher = 0x00100000;
+    unsigned bytes;
     std::vector<std::uint8_t> ram;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> loaded;
 };

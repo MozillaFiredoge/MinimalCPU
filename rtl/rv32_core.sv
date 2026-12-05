@@ -1,7 +1,8 @@
 module rv32_core #(
     parameter logic [31:0] RESET_PC = 32'h8000_0000,
     parameter bit ROOT_CACHE = 1'b0,
-    parameter logic [1:0] MMU_POLICY = cpu_types::MMU_UNCACHED
+    parameter logic [1:0] MMU_POLICY = cpu_types::MMU_UNCACHED,
+    parameter int XLEN = 32
 ) (
     input logic clk, reset, msip, mtip, meip, seip,
     input logic [63:0] time_value,
@@ -9,44 +10,54 @@ module rv32_core #(
     input logic bus_ready, bus_error,
     output cpu_types::access_kind_t bus_kind,
     output logic [33:0] bus_addr,
-    output logic [31:0] bus_wdata,
-    output logic [3:0] bus_wstrb, bus_rstrb,
-    input logic [31:0] bus_rdata,
+    output logic [XLEN-1:0] bus_wdata,
+    output logic [XLEN/8-1:0] bus_wstrb, bus_rstrb,
+    input logic [XLEN-1:0] bus_rdata,
     output logic retire_valid,
-    output logic [31:0] retire_pc, retire_insn, retire_next_pc, retire_wdata,
+    output logic [XLEN-1:0] retire_pc, retire_next_pc, retire_wdata,
+    output logic [31:0] retire_insn,
     output logic [4:0] retire_rd,
     output logic retire_branch, retire_taken,
-    output logic [3:0] retire_store_mask,
-    output logic [31:0] retire_store_addr, retire_store_data,
+    output logic [XLEN/8-1:0] retire_store_mask,
+    output logic [XLEN-1:0] retire_store_addr, retire_store_data,
     output logic trap_valid, fault, trap_to_s,
-    output logic [31:0] trap_cause, trap_tval
+    output logic [XLEN-1:0] trap_cause, trap_tval
 );
     import cpu_types::*;
     typedef enum logic [2:0] { S_FETCH, S_EXEC, S_MEM, S_AMO_WRITE, S_MULDIV, S_SLEEP } state_t;
     state_t state;
-    logic [31:0] pc, insn, regs[1:31];
+    logic [XLEN-1:0] pc, regs[1:31];
+    logic [31:0] insn;
     decoded_t op;
-    logic [31:0] rs1, rs2, result, next_pc, return_pc, vector_pc, csr_data, satp;
-    logic [31:0] load_shifted, load_result, muldiv_value, amo_old, amo_value;
+    logic [XLEN-1:0] rs1, rs2, result, next_pc, return_pc, vector_pc, csr_data, satp;
+    logic [XLEN-1:0] load_shifted, load_result, muldiv_value, amo_old, amo_value;
     logic [33:0] pa, walk_addr, amo_pa;
-    logic [31:0] va, walk_wdata;
+    logic [XLEN-1:0] va, walk_wdata;
     logic [33:2] reserved_word;
     priv_t mode, data_mode, effective_mode;
-    logic [4:0] lane_shift, irq_code;
-    logic [3:0] store_mask;
+    localparam int LANES = XLEN/8, OFFSET = $clog2(LANES);
+    logic [$clog2(XLEN)-1:0] lane_shift;
+    logic [4:0] irq_code;
+    logic [LANES-1:0] store_mask;
+    logic [XLEN-1:0] md_lhs, md_rhs, amo_rhs;
+    logic [OFFSET-1:0] amo_lane;
+    logic reserved_double, reservation_matches_size;
     logic flow_taken, sum, mxr, sys_illegal, irq_valid, wake, muldiv_done;
     logic fetch_inflight, boundary_irq, translation_flush;
     logic request, translated, page_fault, walk_fault, walk_valid, walk_write, walk_finish;
     logic memory_write, sc_failed, reservation_valid, bad_alignment, actual_transfer;
 
-    rv32_decode decode(.insn(insn), .op(op));
+    rv32_decode #(.XLEN(XLEN)) decode(.insn(insn), .op(op));
     assign rs1 = op.rs1 == 0 ? 0 : regs[op.rs1];
     assign rs2 = op.rs2 == 0 ? 0 : regs[op.rs2];
-    rv32_execute execute(.op(op), .pc(pc), .rs1(rs1), .rs2(rs2),
+    rv32_execute #(.XLEN(XLEN)) execute(.op(op), .pc(pc), .rs1(rs1), .rs2(rs2),
                          .result(result), .next_pc(next_pc), .taken(flow_taken));
-    rv32_muldiv muldiv(.clk, .reset, .start(state == S_EXEC && op.muldiv && !trap_valid),
-                       .funct(insn[14:12]), .lhs(rs1), .rhs(rs2), .done(muldiv_done), .value(muldiv_value));
-    rv32_priv privs(.clk, .reset, .retire(retire_valid), .sys(op.sys), .insn, .rs1,
+    // DIVW/REMW operate on signed words; DIVUW/REMUW use unsigned words.
+    assign md_lhs = !op.word_op ? rs1 : (insn[12] ? XLEN'(rs1[31:0]) : XLEN'($signed(rs1[31:0])));
+    assign md_rhs = !op.word_op ? rs2 : (insn[12] ? XLEN'(rs2[31:0]) : XLEN'($signed(rs2[31:0])));
+    rv32_muldiv #(.XLEN(XLEN)) muldiv(.clk, .reset, .start(state == S_EXEC && op.muldiv && !trap_valid),
+                       .funct(insn[14:12]), .lhs(md_lhs), .rhs(md_rhs), .done(muldiv_done), .value(muldiv_value));
+    rv32_priv #(.XLEN(XLEN)) privs(.clk, .reset, .retire(retire_valid), .sys(op.sys), .insn, .rs1,
                     .time_value, .msip, .mtip, .meip, .seip,
                     .trap(trap_valid), .cause(trap_cause), .epc(pc), .tval(trap_tval),
                     .mode, .data_mode, .satp, .csr_data, .return_pc, .vector_pc,
@@ -58,73 +69,95 @@ module rv32_core #(
     assign va = state == S_FETCH ? pc : result;
     assign effective_mode = state == S_FETCH ? mode : data_mode;
     assign memory_write = op.mem inside {STORE, SC, AMO};
-    rv32_sv32 #(.ROOT_CACHE(ROOT_CACHE), .MMU_POLICY(MMU_POLICY)) mmu(.clk, .reset, .request, .finish(walk_finish),
+    assign reservation_matches_size = reservation_valid && (XLEN == 32 || reserved_double == (op.size_log2 == 3));
+    if (XLEN == 32) begin : g_sv32
+        rv32_sv32 #(.ROOT_CACHE(ROOT_CACHE), .MMU_POLICY(MMU_POLICY)) mmu(.clk, .reset, .request, .finish(walk_finish),
                   .flush(translation_flush), .va, .satp, .effective_mode,
                   .execute(state == S_FETCH), .write_access(state == S_MEM && memory_write),
                   .read_access(state == S_MEM && (op.mem inside {LOAD, LR, AMO})), .sum, .mxr,
-                  .conditional_store(op.mem == SC), .reservation_valid, .reserved_word,
+                  .conditional_store(op.mem == SC), .reservation_valid(reservation_matches_size), .reserved_word,
                   .translated, .page_fault, .access_fault(walk_fault), .pa,
                   .walk_valid, .walk_write, .walk_addr, .walk_wdata,
                   .ready(bus_ready), .error(bus_error), .pte(bus_rdata));
+    end else begin : g_sv39
+        if (XLEN != 64 || ROOT_CACHE || !(MMU_POLICY inside {MMU_UNCACHED, MMU_TLB2})) begin : g_invalid
+            initial $fatal(1, "Select RV64 with an uncached or two-entry Sv39 walker");
+        end
+        rv64_sv39 #(.CACHE(MMU_POLICY == MMU_TLB2)) mmu(.clk, .reset, .request, .finish(walk_finish),
+                  .flush(translation_flush), .va, .satp, .effective_mode,
+                  .execute(state == S_FETCH), .write_access(state == S_MEM && memory_write),
+                  .read_access(state == S_MEM && (op.mem inside {LOAD, LR, AMO})), .sum, .mxr,
+                  .conditional_store(op.mem == SC), .reservation_valid(reservation_matches_size), .reserved_word,
+                  .translated, .page_fault, .access_fault(walk_fault), .pa,
+                  .walk_valid, .walk_write, .walk_addr, .walk_wdata,
+                  .ready(bus_ready), .error(bus_error), .pte(bus_rdata));
+    end
     assign sc_failed = state == S_MEM && op.mem == SC && translated &&
-                       (!reservation_valid || reserved_word != pa[33:2]);
+                       (!reservation_matches_size || reserved_word != pa[33:2]);
     assign actual_transfer = (request && translated && !sc_failed) || state == S_AMO_WRITE;
     assign walk_finish = request && (page_fault || walk_fault || sc_failed ||
                                      (translated && bus_ready));
 
-    assign lane_shift = {result[1:0], 3'b0};
+    assign lane_shift = {result[OFFSET-1:0], 3'b0};
     assign load_shifted = bus_rdata >> lane_shift;
     always_comb begin
         case (op.size_log2)
             0: begin
-                store_mask = 4'b0001;
-                load_result = {{24{!op.load_unsigned && load_shifted[7]}}, load_shifted[7:0]};
+                store_mask = LANES'(1);
+                load_result = {{(XLEN-8){!op.load_unsigned && load_shifted[7]}}, load_shifted[7:0]};
             end
             1: begin
-                store_mask = 4'b0011;
-                load_result = {{16{!op.load_unsigned && load_shifted[15]}}, load_shifted[15:0]};
+                store_mask = LANES'(3);
+                load_result = {{(XLEN-16){!op.load_unsigned && load_shifted[15]}}, load_shifted[15:0]};
+            end
+            2: begin
+                store_mask = LANES'(15);
+                load_result = op.load_unsigned ? XLEN'(load_shifted[31:0]) : XLEN'($signed(load_shifted[31:0]));
             end
             default: begin
-                store_mask = 4'b1111;
+                store_mask = '1;
                 load_result = load_shifted;
             end
         endcase
+        amo_rhs = op.size_log2 == 2 ? XLEN'($signed(rs2[31:0])) : rs2;
         case (insn[31:27])
-            0:  amo_value = amo_old + rs2;
-            1:  amo_value = rs2;
-            4:  amo_value = amo_old ^ rs2;
-            8:  amo_value = amo_old | rs2;
-            12: amo_value = amo_old & rs2;
-            16: amo_value = $signed(amo_old) < $signed(rs2) ? amo_old : rs2;
-            20: amo_value = $signed(amo_old) > $signed(rs2) ? amo_old : rs2;
-            24: amo_value = amo_old < rs2 ? amo_old : rs2;
-            default: amo_value = amo_old > rs2 ? amo_old : rs2;
+            0:  amo_value = amo_old + amo_rhs;
+            1:  amo_value = amo_rhs;
+            4:  amo_value = amo_old ^ amo_rhs;
+            8:  amo_value = amo_old | amo_rhs;
+            12: amo_value = amo_old & amo_rhs;
+            16: amo_value = $signed(amo_old) < $signed(amo_rhs) ? amo_old : amo_rhs;
+            20: amo_value = $signed(amo_old) > $signed(amo_rhs) ? amo_old : amo_rhs;
+            24: amo_value = amo_old < amo_rhs ? amo_old : amo_rhs;
+            default: amo_value = amo_old > amo_rhs ? amo_old : amo_rhs;
         endcase
     end
+    assign amo_lane = amo_pa[OFFSET-1:0];
     assign bad_alignment = (op.size_log2 == 1 && result[0]) ||
-                           (op.size_log2 == 2 && result[1:0] != 0);
+                           (op.size_log2 == 2 && result[1:0] != 0) ||
+                           (op.size_log2 == 3 && result[2:0] != 0);
     assign bus_valid = !reset && (walk_valid || actual_transfer);
     // MMIO reads can have side effects on individual byte registers.
     assign bus_rstrb = bus_wstrb != 0 ? 0 :
-                       (walk_valid || state == S_FETCH ? 4'hf : store_mask << result[1:0]);
+                       (walk_valid || state == S_FETCH ? {LANES{1'b1}} : store_mask << result[OFFSET-1:0]);
     assign bus_atomic = !walk_valid && ((state == S_MEM && (op.mem inside {LR, SC, AMO})) ||
                                        state == S_AMO_WRITE);
     always_comb begin
         bus_kind = state == S_FETCH ? FETCH : DATA;
-        bus_addr = {pa[33:2], 2'b00};
+        bus_addr = {pa[33:OFFSET], {OFFSET{1'b0}}};
         bus_wstrb = 0;
         bus_wdata = rs2 << lane_shift;
         if (walk_valid) begin
             bus_kind = PAGE_TABLE;
             bus_addr = walk_addr;
-            bus_wstrb = walk_write ? 4'hf : 0;
+            bus_wstrb = walk_write ? {LANES{1'b1}} : 0;
             bus_wdata = walk_wdata;
         end else if (state == S_AMO_WRITE) begin
-            bus_addr = amo_pa;
-            bus_wdata = amo_value;
-            bus_wstrb = 4'hf;
+            bus_addr = {amo_pa[33:OFFSET], {OFFSET{1'b0}}};
+            bus_wdata = amo_value << {amo_lane, 3'b0};
+            bus_wstrb = store_mask << amo_lane;
         end else if (state == S_MEM && (op.mem inside {STORE, SC}))
-            bus_wstrb = store_mask << result[1:0];
+            bus_wstrb = store_mask << result[OFFSET-1:0];
     end
 
     // Interrupts are taken before execution, never between halves of a bus transfer or AMO.
@@ -134,16 +167,16 @@ module rv32_core #(
         trap_tval = 0;
         if (!reset && boundary_irq) begin
             trap_valid = 1;
-            trap_cause = {1'b1, 26'b0, irq_code};
+            trap_cause = {1'b1, {(XLEN-6){1'b0}}, irq_code};
         end else if (!reset && state == S_EXEC) begin
             trap_valid = 1;
             if (irq_valid)
-                trap_cause = {1'b1, 26'b0, irq_code};
+                trap_cause = {1'b1, {(XLEN-6){1'b0}}, irq_code};
             else if (!op.legal || sys_illegal) begin
                 trap_cause = 2;
-                trap_tval = insn;
+                trap_tval = XLEN'(insn);
             end else if (op.sys == ECALL)
-                trap_cause = 8 + {30'b0, mode};
+                trap_cause = XLEN'(8) + XLEN'(mode);
             else if (op.sys == EBREAK) begin
                 trap_cause = 3;
                 trap_tval = pc;
@@ -167,7 +200,7 @@ module rv32_core #(
                 trap_cause = page_fault ? 13 : 5;
         end
     end
-    assign fault = trap_valid && !trap_cause[31];
+    assign fault = trap_valid && !trap_cause[XLEN-1];
     assign retire_valid = !reset && !trap_valid &&
         ((state == S_EXEC && op.mem == NO_MEM && !op.muldiv) ||
          (state == S_MEM && (sc_failed || (translated && bus_ready && op.mem != AMO))) ||
@@ -179,10 +212,10 @@ module rv32_core #(
     always_comb begin
         if (op.rd == 0) retire_wdata = 0;
         else if (op.sys == CSR) retire_wdata = csr_data;
-        else if (op.muldiv) retire_wdata = muldiv_value;
+        else if (op.muldiv) retire_wdata = op.word_op ? XLEN'($signed(muldiv_value[31:0])) : muldiv_value;
         else case (op.mem)
             LOAD, LR: retire_wdata = load_result;
-            SC: retire_wdata = {31'b0, sc_failed};
+            SC: retire_wdata = XLEN'(sc_failed);
             AMO: retire_wdata = amo_old;
             default: retire_wdata = result;
         endcase
@@ -190,8 +223,8 @@ module rv32_core #(
     assign retire_branch = op.flow inside {EQ, NE, LT, GE, LTU, GEU};
     assign retire_taken = retire_branch && flow_taken;
     assign retire_store_mask = (memory_write && !sc_failed && !walk_valid) ? bus_wstrb : 0;
-    assign retire_store_addr = retire_store_mask != 0 ? {result[31:2], 2'b00} : 0;
-    for (genvar lane = 0; lane < 4; lane++) begin : g_store_byte
+    assign retire_store_addr = retire_store_mask != 0 ? {result[XLEN-1:OFFSET], {OFFSET{1'b0}}} : 0;
+    for (genvar lane = 0; lane < LANES; lane++) begin : g_store_byte
         assign retire_store_data[8*lane +: 8] =
             retire_store_mask[lane] ? bus_wdata[8*lane +: 8] : 8'h00;
     end
@@ -201,11 +234,11 @@ module rv32_core #(
         fetch_inflight <= !reset && state == S_FETCH && !trap_valid && !(translated && bus_ready);
         if (reset) begin
             state <= S_FETCH;
-            pc <= RESET_PC;
+            pc <= XLEN'(RESET_PC);
             insn <= 0;
             reservation_valid <= 0;
         end else begin
-            if (bus_valid && bus_ready && !bus_error && bus_wstrb != 0 && bus_addr[33:2] == reserved_word)
+            if (bus_valid && bus_ready && !bus_error && bus_wstrb != 0 && bus_addr[33:OFFSET] == reserved_word[33:OFFSET])
                 reservation_valid <= 0;
             if (trap_valid) begin
                 pc <= vector_pc;
@@ -218,17 +251,18 @@ module rv32_core #(
                 if (op.mem == LR) begin
                     reservation_valid <= 1;
                     reserved_word <= pa[33:2];
+                    reserved_double <= op.size_log2 == 3;
                 end
                 if (op.mem == SC || (op.sys inside {MRET, SRET})) reservation_valid <= 0;
             end else case (state)
                 S_FETCH: if (translated && bus_ready) begin
-                    insn <= bus_rdata;
+                    insn <= 32'(bus_rdata >> {pa[OFFSET-1:0], 3'b0});
                     state <= S_EXEC;
                 end
                 S_EXEC: state <= op.muldiv ? S_MULDIV : S_MEM;
                 S_MEM: if (translated && bus_ready && op.mem == AMO) begin
                     amo_pa <= pa;
-                    amo_old <= bus_rdata;
+                    amo_old <= load_result;
                     state <= S_AMO_WRITE;
                 end
                 S_SLEEP: if (wake) state <= S_FETCH;

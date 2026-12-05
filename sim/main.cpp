@@ -64,7 +64,7 @@ static std::ofstream output(const std::string& path) {
 }
 
 static int run(const Options& opt) {
-    Platform platform(opt.image);
+    Platform platform(opt.image, sizeof(decltype(Vdut::bus_wdata)));
     for (const auto& load : opt.loads) platform.load(load.first, load.second);
     platform.console.until_line = opt.until_line;
     bool input_open = opt.uart_stdin;
@@ -99,7 +99,7 @@ static int run(const Options& opt) {
 
     std::optional<Request> stalled;
     std::uint64_t waits = 0;
-    struct Fault { std::uint32_t pc, insn, cause, tval; };
+    struct Fault { std::uint64_t pc, insn, cause, tval; };
     std::optional<Fault> stopped;
     while (!platform.finished && !platform.console.matched && counts.cycles < opt.max_cycles) {
         if (input_open && (counts.cycles & 4095) == 0) {
@@ -108,7 +108,7 @@ static int run(const Options& opt) {
                 char bytes[128];
                 const auto n = read(STDIN_FILENO, bytes, sizeof(bytes));
                 if (n <= 0) input_open = false;
-                for (decltype(+n) i = 0; i < n; ++i) platform.receive(bytes[i]);
+                for (ssize_t i = 0; i < n; ++i) platform.receive(bytes[i]);
             }
         }
         cpu.clk = 0;

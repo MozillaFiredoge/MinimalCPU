@@ -12,11 +12,15 @@ import time
 from linux_images import prepare
 
 
-def smoke(command, log_path, timeout):
+def shell_marker(xlen):
+    return f"GUEST_OK riscv{xlen} sv{32 if xlen == 32 else 39}"
+
+
+def smoke(command, log_path, timeout, xlen=32, *, exits_on_reply=False):
     # Only the guest can assemble this reply. The echoed command contains format specifiers.
-    probe = (b"while read -r key sep val; do [ \"$key\" = mmu ] && mmu=$val; done </proc/cpuinfo\n"
+    probe = (b"while read -r key sep val; do [ \"$key\" = mmu ] && mmu=$val; done </proc/cpuinfo; "
              b"printf 'GUEST_OK %s %s\\n' \"$(uname -m)\" \"$mmu\"\n")
-    reply = re.compile(rb"(?m)^GUEST_OK riscv32 sv32\r?\n")
+    reply = re.compile(rb"(?m)^" + shell_marker(xlen).encode() + rb"\r?\n")
     deadline = time.monotonic() + timeout
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with log_path.open("wb") as log, subprocess.Popen(
@@ -38,6 +42,8 @@ def smoke(command, log_path, timeout):
                 sys.stdout.buffer.flush()
                 tail = (tail + chunk)[-16384:]
                 if sent and reply.search(tail):
+                    if exits_on_reply and guest.wait(timeout=10):
+                        raise RuntimeError(f"simulator failed after shell reply; see {log_path}")
                     return
                 if not sent and re.search(rb"(?:^|[\r\n])[^\r\n]{0,80}# $", tail):
                     guest.stdin.write(probe)
@@ -48,7 +54,7 @@ def smoke(command, log_path, timeout):
                 guest.wait(timeout=3)
             except subprocess.TimeoutExpired:
                 guest.kill()
-        raise SystemExit(f"RV32/Sv32 shell probe failed; see {log_path}")
+        raise SystemExit(f"RV{xlen} shell probe failed; see {log_path}")
 
 
 def main():
@@ -59,19 +65,23 @@ def main():
     source.add_argument("--images", type=Path,
                         help="boot an existing directory of user-supplied images as-is")
     parser.add_argument("--smoke", action="store_true")
+    parser.add_argument("--xlen", type=int, choices=(32, 64), default=32)
     parser.add_argument("--timeout", type=int, default=60)
     parser.add_argument("--log", type=Path, default=Path("build/qemu-serial.log"))
     args = parser.parse_args()
     images = args.images if args.images is not None else args.cache
     if args.images is None:
+        if args.xlen != 32:
+            parser.error("specify --images for RV64 (make rv64-linux-images)")
         prepare(images)
     for name in ("fw_dynamic.bin", "Image", "rootfs.gz"):
         if not (images / name).is_file():
             parser.error(f"missing boot image: {images / name}")
     command = [
-        "qemu-system-riscv32", "-machine", "virt", "-cpu",
-        "rv32,c=false,f=false,d=false,h=false,zfa=false,sstc=false,"
-        "zba=false,zbb=false,zbc=false,zbs=false,zicbom=false,zicboz=false",
+        f"qemu-system-riscv{args.xlen}", "-machine", "virt", "-cpu",
+        f"rv{args.xlen},c=false,f=false,d=false,h=false,zfa=false,sstc=false,"
+        "zba=false,zbb=false,zbc=false,zbs=false,zicbom=false,zicboz=false"
+        + (",sv48=false,sv57=false" if args.xlen == 64 else ""),
         "-smp", "1", "-m", "128M",
         "-nic", "none", "-no-reboot", "-bios", str(images / "fw_dynamic.bin"),
         "-kernel", str(images / "Image"), "-initrd", str(images / "rootfs.gz"),
@@ -79,7 +89,7 @@ def main():
     ]
     if args.smoke:
         command.extend(["-display", "none", "-monitor", "none", "-serial", "stdio"])
-        smoke(command, args.log, args.timeout)
+        smoke(command, args.log, args.timeout, args.xlen)
     else:
         command.append("-nographic")
         os.execvp(command[0], command)

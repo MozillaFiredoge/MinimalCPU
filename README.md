@@ -1,11 +1,43 @@
 # MinimalCPU · RISC-V 微架构实验核
 
-MinimalCPU 是一颗用 SystemVerilog 编写的 32 位 RISC-V 多周期顺序核（RV32IMA）。在 Verilator 里，可以逐条查看已提交的指令，也可以追踪每一笔物理访存。
+MinimalCPU 是一颗用 SystemVerilog 编写的多周期 RISC-V 顺序核。同一套整数执行、乘除法、原子访存和特权态逻辑可以生成 RV32IMA 或 RV64IMA。Verilator 仿真会记录每条已提交指令，并在物理总线上分别统计取指、数据和页表访问。
 
 **如果地址翻译缓存只有 16 字节，记住什么最划算？** 默认的 Sv32 遍历器每次都从根页表读起。两种缓存各用 101 位，一种记住 3 个下级页表的位置，另一种记住 2 个完整的地址翻译。用同一份程序运行三种配置，可以在物理总线上逐笔看到它们各自省下了哪些读。
 
 - **自研核在 Verilator 上运行裸机程序。** 已跑通整数乘除、原子指令、M/S/U 特权态和中断。U 态程序缺页时，S 态处理程序可以修复页表并返回原指令继续执行。
 - **自研 RV32 核在 Verilator 中启动到 Linux 早期串口。** `make rtl-linux-earlycon` 从复位运行 OpenSBI，进入 S 态 Linux，核对串口版本行及硬件页表读数。QEMU 提供可交互的 BusyBox shell 作软件参照。
+- **自研 RV64 核在 Verilator 中进入 BusyBox。** OpenSBI 从复位交给 S 态 Linux，内核使用 Sv39 建立地址空间，执行 U 态的 `/bin/sh`。可以在串口运行命令并读取 `/proc`。
+
+## 在 RV64 核上运行 Linux
+
+在 Linux 或 WSL 的 Ubuntu 中，先安装工具并构建一次镜像。脚本校验四份上游源码，生成 OpenSBI 1.6、Linux 6.9 和静态链接的 BusyBox 1.36.1。三者使用整数 LP64 ABI，可以在同一个没有浮点和压缩指令扩展的 hart 上运行。[镜像构建](tools/build_rv64_linux.sh) · [内核配置](sw/linux/rv64_kernel.config)
+
+```sh
+sudo apt install build-essential python3 verilator qemu-system-misc device-tree-compiler \
+    gcc-riscv64-unknown-elf binutils-riscv64-unknown-elf clang lld llvm flex bison \
+    bc libelf-dev libssl-dev rsync curl xz-utils bzip2
+make rv64-linux-images
+make rv64-qemu-smoke
+make rv64-linux-smoke
+make rv64-linux
+```
+
+`rv64-qemu-smoke` 和 `rv64-linux-smoke` 使用同一份固件、内核和 initramfs。探针等到串口出现 shell 提示符，执行 `uname -m` 并读取 `/proc/cpuinfo` 的 MMU 类型，预期得到 `GUEST_OK riscv64 sv39`。RTL 的串口记录和总线计数在 `build/rv64_core/linux-shell/`。最后一条命令打开自研核的交互式串口，按 Ctrl+C 结束。单独核对第一条内核版本行可运行 `make rv64-linux-earlycon`。
+
+若使用版本化的 LLVM 工具，可设 `LLVM_BINDIR=/usr/lib/llvm-20/bin`。WSL 下可设 `RV64_WORKDIR=/var/tmp/minimalcpu-rv64` 复用 Linux 文件系统中的编译目录。构建结果位于 `build/linux64/`，后续启动可以离线进行。
+
+在零等待、两项 TLB 的一次实测中，自研核从复位到首条 Linux 版本行用了 12,454,324 个周期，物理页表读 197 次。从复位到 shell 返回探针结果共 84,588,725 个周期，提交 34,589,660 条指令，物理页表读 1,342,158 次、写 5 次。shell 数据包含等待主机经串口送入命令的时间，会随输入时刻略有变化。
+
+### Sv39 裸机对照
+
+`make rv64-test` 用 QEMU 和自研核验证 64 位运算、字宽指令、原子访存、M/S 软件中断和 U 态陷入。Sv39 遍历器支持 4 KiB、2 MiB、1 GiB 映射，读写 64 位 PTE，以 34 位物理地址寻址。两项全相联 TLB 用 117 位，包括每项的 27 位虚页号、22 位物理页号、6 位标志、2 位页级别、1 位有效位，以及两项共享的 1 位 LRU。[RV64 指令与特权态测试](sw/rv64_isa.S) · [Sv39 遍历器](rtl/rv64_sv39.sv)
+
+| 同一份 Sv39 测试程序 | 物理页表读 | A/D 写回 | 零等待周期 | 三拍等待周期 |
+| --- | ---: | ---: | ---: | ---: |
+| 无缓存 | 32 | 2 | 777 | 2037 |
+| 两项 TLB | 23 | 2 | 768 | 2001 |
+
+四次执行均提交 347 条指令。测试逐条比较提交、异常以及取指和数据事务，覆盖切换根页表、`SFENCE.VMA` 后重映射、非规范地址与大页对齐。超出 34 位物理总线的访问由 RTL 的板级测试单独核对。[轨迹校验](tests/rv64.py)
 
 ## 跑一次 MMU 实验
 
@@ -70,17 +102,18 @@ TLB 命中时按本次访问的特权态、SUM、MXR 和取指／读／写类型
 | 比较三种配置的页表流量、失效与架构轨迹 | `make mmu-compare` |
 | 启动交互式 Linux | `make qemu`，依次按 Ctrl+A、X 退出 |
 | 运行全套回归，包括 QEMU Linux 启动与 RTL 对照 | `make check` |
-| 静态检查或对照通用 LUT4 面积 | `make lint` 或 `make synth synth-root-cache synth-tlb` |
+| 静态检查或对照通用 LUT4 面积 | `make lint` 或 `make synth synth-root-cache synth-tlb synth-rv64` |
 
-同一版 RTL 经 Yosys 0.33 映射得到以下整核面积。101 位预算只统计跨翻译保留的状态，整核面积还包含遍历器、寄存器堆和观测端口。
+同一版 RTL 经 Yosys 0.33 映射得到以下整核面积。16 字节预算只统计跨翻译保留的状态，整核面积还包含遍历器、寄存器堆和观测端口。
 
 | 配置 | 通用 LUT4 | 触发器 |
 | --- | ---: | ---: |
-| 无缓存 | 7158 | 1944 |
-| 3 项根缓存 | 7268 | 2045 |
-| 2 项统一 TLB | 7324 | 2046 |
+| RV32 无缓存 | 7232 | 1944 |
+| RV32 三项根缓存 | 7343 | 2045 |
+| RV32 两项统一 TLB | 7415 | 2046 |
+| RV64 两项统一 TLB | 13779 | 3624 |
 
-三种配置都超过项目关注的 5000 LUT4 参考线。平台 RAM、外设和总线流量计数在 C++ 中实现。Intel FPGA 的 LE/ALM 和实际最高频率需按目标器件测量。
+四种配置都超过项目关注的 5000 LUT4 参考线。平台 RAM、外设和总线流量计数在 C++ 中实现。Intel FPGA 的 LE/ALM 和实际最高频率需按目标器件测量。
 
 <details>
 <summary>指令、特权态与缺页测试覆盖了什么？</summary>
@@ -103,7 +136,7 @@ TLB 命中时按本次访问的特权态、SUM、MXR 和取指／读／写类型
 | `retire.csv` | 按程序顺序提交的 PC、指令、寄存器写回、分支结果和存储的对齐虚地址 |
 | `traps.csv` | 异常或中断的周期、EPC、原因、TVAL 和目标特权态 |
 
-总线一次只处理一笔事务，等待时请求保持稳定。物理地址按 4 字节对齐，`bus_wstrb` 指定小端字节通道，全零表示读。上升沿 `bus_valid && bus_ready` 时计数一次，包括带错误响应的传输。软件建表和修复页表项计入 `data_writes`，硬件遍历与 A/D 写回计入 `ptw_reads` 和 `ptw_writes`。[物理总线计数器](sim/traffic.hpp)
+总线一次只处理一笔事务，等待时请求保持稳定。RV32 和 RV64 的物理总线地址分别按 4 和 8 字节对齐。`bus_wstrb` 指定小端写入通道，全零表示读，`bus_rstrb` 指定读取通道。上升沿 `bus_valid && bus_ready` 时计数一次，包括带错误响应的传输。软件建表和修复页表项计入 `data_writes`，硬件遍历与 A/D 写回计入 `ptw_reads` 和 `ptw_writes`。[物理总线计数器](sim/traffic.hpp)
 
 三个基准各有 355 次物理取指、22 次数据读、40 次数据写。加上页表读，无缓存共 578 笔传输，根缓存共 563 笔。两项 TLB 在 `seq16`、`alt2` 上共 450 笔，在 `same1` 上共 420 笔。每笔多等三拍，就能从这些总数算出两种等待设置的周期差。
 
@@ -118,7 +151,7 @@ TLB 命中时按本次访问的特权态、SUM、MXR 和取指／读／写类型
 
 `make stage2` 在 Verilator 上运行六个用例，也可用 `make isa-test` 或 `make priv-test` 单独检查指令或特权态。`make stage2-reference` 让 QEMU 和 RTL 运行相同的八份参考固件并核对串口输出。物理地址空洞与未对齐访问策略由本平台的专用用例检查。当前验证环境为 Ubuntu 24.04、Verilator 5.020 和 QEMU 8.2.2。
 
-可选的面积对照需要 `yosys`、`curl` 和 `unzip`。在 x86-64 Linux 上会下载并校验 sv2v 0.0.13，其他环境可用 `SV2V=/path/to/sv2v` 指定已有的前端。三个综合目标在 `build/rv32_core/` 下分别生成 `synth/area.json`、`root3/synth/area.json`、`tlb2/synth/area.json`。
+可选的面积对照需要 `yosys`、`curl` 和 `unzip`。在 x86-64 Linux 上会下载并校验 sv2v 0.0.13，其他环境可用 `SV2V=/path/to/sv2v` 指定已有的前端。三个 RV32 综合目标在 `build/rv32_core/` 下分别生成 `synth/area.json`、`root3/synth/area.json`、`tlb2/synth/area.json`。RV64 报告位于 `build/rv64_core/tlb2/synth/area.json`。
 
 最初的 RV32I 核用相同流程测得 3502 个 LUT4 和 1060 个触发器。原有串口程序仍作为回归用例，在零等待和三拍等待下分别耗时 119、323 个周期，两次都提交 51 条指令。
 

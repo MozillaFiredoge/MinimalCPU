@@ -1,4 +1,4 @@
-module rv32_decode (
+module rv32_decode #(parameter int XLEN = 32) (
     input  logic [31:0] insn,
     output cpu_types::decoded_t op
 );
@@ -52,18 +52,20 @@ module rv32_decode (
                     op.mem = STORE;
                     op.rs2 = insn[24:20];
                     op.imm = {{20{insn[31]}}, insn[31:25], insn[11:7]};
-                    op.legal = funct3 <= 2;
+                    op.legal = funct3 <= (XLEN == 64 ? 3 : 2);
                 end else begin
                     op.mem = LOAD;
                     op.rd = insn[11:7];
                     op.imm = {{20{insn[31]}}, insn[31:20]};
                     op.load_unsigned = funct3[2];
-                    op.legal = funct3 inside {0, 1, 2, 4, 5};
+                    op.legal = (funct3 inside {0, 1, 2, 4, 5}) ||
+                               (XLEN == 64 && (funct3 inside {3, 6}));
                 end
             end
-            7'b0010011, 7'b0110011: begin
+            7'b0010011, 7'b0110011, 7'b0011011, 7'b0111011: begin
                 op.rs1 = insn[19:15];
                 op.rd = insn[11:7];
+                op.word_op = insn[3];
                 op.immediate_b = !insn[5];
                 if (op.immediate_b)
                     op.imm = {{20{insn[31]}}, insn[31:20]};
@@ -76,13 +78,17 @@ module rv32_decode (
                         op.alu = SUB;
                         op.legal = 1;
                     end
-                    1: begin op.alu = SLL; op.legal = funct7 == 0; end
+                    1: begin
+                        op.alu = SLL;
+                        op.legal = funct7 == 0 || (XLEN == 64 && !op.word_op && op.immediate_b && funct7 == 1);
+                    end
                     2: op.alu = SLT;
                     3: op.alu = SLTU;
                     4: op.alu = XOR_OP;
                     5: begin
                         op.alu = insn[30] ? SRA : SRL;
-                        op.legal = (funct7 == 0 || funct7 == 7'h20);
+                        op.legal = (funct7 inside {0, 7'h20}) ||
+                                   (XLEN == 64 && !op.word_op && op.immediate_b && (funct7 inside {1, 7'h21}));
                     end
                     6: op.alu = OR_OP;
                     7: op.alu = AND_OP;
@@ -91,14 +97,17 @@ module rv32_decode (
                     op.legal = 1;
                     op.muldiv = 1;
                 end
+                if (op.word_op)
+                    op.legal = op.legal && XLEN == 64 &&
+                               (op.muldiv ? (funct3 == 0 || funct3 >= 4) : (funct3 inside {0, 1, 5}));
             end
-            7'b0101111: begin // RV32A word operations, ordered on the single blocking port.
+            7'b0101111: begin // Word/doubleword atomics are ordered on the single blocking port.
                 op.rs1 = insn[19:15];
                 op.rs2 = insn[24:20];
                 op.rd = insn[11:7];
                 op.immediate_b = 1;
-                op.size_log2 = 2;
-                op.legal = funct3 == 3'b010;
+                op.size_log2 = funct3[1:0];
+                op.legal = funct3 == 2 || (XLEN == 64 && funct3 == 3);
                 case (insn[31:27])
                     5'b00010: begin op.mem = LR; op.legal = op.legal && op.rs2 == 0; end
                     5'b00011: op.mem = SC;
