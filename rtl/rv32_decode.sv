@@ -135,7 +135,10 @@ module rv32_decode #(parameter int XLEN = 32) (
                 end
             end
             // With one blocking port, all earlier transfers have already completed.
-            7'b0001111: op.legal = (funct3 == 0 || funct3 == 1);
+            7'b0001111: begin
+                op.legal = (funct3 == 0 || funct3 == 1);
+                if (funct3 == 1) op.sys = FENCE_I;
+            end
             default: op.legal = 0;
         endcase
     end

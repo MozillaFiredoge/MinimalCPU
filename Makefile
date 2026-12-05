@@ -3,7 +3,7 @@
 
 BUILD ?= build
 CORE_TOP ?= rv32_core
-CORE_RTL ?= rtl/cpu_types.sv rtl/rv32_decode.sv rtl/rv32_execute.sv rtl/rv32_muldiv.sv rtl/rv32_priv.sv rtl/rv32_tlb.sv rtl/rv32_sv32.sv rtl/rv64_sv39.sv rtl/rv32_core.sv
+CORE_RTL ?= rtl/cpu_types.sv rtl/rv32_decode.sv rtl/rv32_execute.sv rtl/rv32_muldiv.sv rtl/rv32_priv.sv rtl/rv32_tlb.sv rtl/rv32_sv32.sv rtl/rv64_sv39.sv rtl/rv64_fetch_stage.sv rtl/rv32_core.sv
 CROSS ?= riscv64-unknown-elf-
 VERILATOR ?= verilator
 YOSYS ?= yosys
@@ -17,6 +17,7 @@ ROOT3_SIM := $(OBJ)/root3/Vdut
 TLB2_SIM := $(OBJ)/tlb2/Vdut
 RV64_SIM := $(BUILD)/rv64_core/tlb2/Vdut
 RV64_BASE_SIM := $(BUILD)/rv64_core/uncached/Vdut
+RV64_PIPE_SIM := $(BUILD)/rv64_core/pipeline/Vdut
 RV64_IMAGES ?= $(BUILD)/linux64
 SMOKE := $(BUILD)/smoke.bin
 IMAGE ?= $(SMOKE)
@@ -25,7 +26,7 @@ QEMU_IMAGES = $(if $(LINUX_IMAGES),--images "$(LINUX_IMAGES)",--cache "$(BUILD)/
 VFLAGS := --top-module $(CORE_TOP) --prefix Vdut --assert -Wall -Wno-UNUSEDSIGNAL
 
 .PHONY: check rtl-smoke rtl-run traffic-test lint qemu-smoke qemu linux-images synth synth-root-cache synth-tlb stage2 isa-test priv-test sv32-test mmu-baseline mmu-compare stage2-reference
-check: rtl-smoke traffic-test qemu-smoke stage2 stage2-reference $(if $(filter rv32_core,$(CORE_TOP)),mmu-compare rtl-linux-earlycon rv64-test)
+check: rtl-smoke traffic-test qemu-smoke stage2 stage2-reference $(if $(filter rv32_core,$(CORE_TOP)),mmu-compare rtl-linux-earlycon rv64-test rv64-pipeline-test)
 
 $(BUILD):
 	mkdir -p "$@"
@@ -83,7 +84,9 @@ $(ROOT3_SIM): private CACHE_PARAM := "-GMMU_POLICY=2'd1"
 $(TLB2_SIM): private CACHE_PARAM := "-GMMU_POLICY=2'd2"
 $(RV64_SIM): private CACHE_PARAM := -GXLEN=64 "-GMMU_POLICY=2'd2"
 $(RV64_BASE_SIM): private CACHE_PARAM := -GXLEN=64
-$(SIM) $(ROOT3_SIM) $(TLB2_SIM) $(RV64_SIM) $(RV64_BASE_SIM): $(CORE_RTL) sim/main.cpp sim/platform.hpp sim/uart.hpp sim/traffic.hpp Makefile | $(BUILD)
+RV64_PIPE_FLAGS := -GXLEN=64 "-GMMU_POLICY=2'd2" "-GPIPELINED=1'b1"
+$(RV64_PIPE_SIM): private CACHE_PARAM := $(RV64_PIPE_FLAGS)
+$(SIM) $(ROOT3_SIM) $(TLB2_SIM) $(RV64_SIM) $(RV64_BASE_SIM) $(RV64_PIPE_SIM): $(CORE_RTL) sim/main.cpp sim/platform.hpp sim/uart.hpp sim/traffic.hpp Makefile | $(BUILD)
 	mkdir -p "$(@D)"
 	+$(VERILATOR) $(VFLAGS) $(CACHE_PARAM) --cc --exe --build -j 2 --Mdir "$(@D)" \
 	    -CFLAGS "-std=c++17" $(CORE_RTL) "$(abspath sim/main.cpp)"
@@ -91,6 +94,7 @@ $(SIM) $(ROOT3_SIM) $(TLB2_SIM) $(RV64_SIM) $(RV64_BASE_SIM): $(CORE_RTL) sim/ma
 lint:
 	$(VERILATOR) $(VFLAGS) --lint-only $(CORE_RTL)
 	$(VERILATOR) $(VFLAGS) -GXLEN=64 "-GMMU_POLICY=2'd2" --lint-only $(CORE_RTL)
+	$(VERILATOR) $(VFLAGS) $(RV64_PIPE_FLAGS) --lint-only $(CORE_RTL)
 
 rtl-run: $(SIM) $(IMAGE)
 	"$(SIM)" "$(IMAGE)" --wait "$(WAIT)" --max-cycles "$(MAX_CYCLES)" --stats "$(OBJ)/stats.json" --trace "$(OBJ)/retire.csv"
@@ -121,14 +125,24 @@ rtl-linux-earlycon: $(TLB2_SIM)
 
 .PHONY: rv64-test rv64-linux-images rv64-linux-earlycon rv64-linux rv64-linux-smoke rv64-qemu-smoke
 $(BUILD)/rv64_isa.elf: sw/rv64_isa.S
+$(BUILD)/rv64_pipeline_bench.elf: sw/rv64_pipeline_bench.S
+$(BUILD)/rv64_fetch_redirect.elf: sw/rv64_fetch_redirect.S
 $(BUILD)/rv64_sv39.elf $(BUILD)/rv64_sv39-ref.elf: sw/rv64_sv39.S
 $(BUILD)/rv64_sv39-ref.elf: private RV64_ASFLAGS := --defsym ARCH_REFERENCE=1
-$(BUILD)/rv64_isa.elf $(BUILD)/rv64_sv39.elf $(BUILD)/rv64_sv39-ref.elf: sw/test.inc sw/link.ld | $(BUILD)
+RV64_GUESTS := rv64_isa rv64_sv39 rv64_sv39-ref rv64_pipeline_bench rv64_fetch_redirect
+$(addprefix $(BUILD)/,$(addsuffix .elf,$(RV64_GUESTS))): sw/test.inc sw/link.ld | $(BUILD)
 	$(CROSS)as -march=rv64ima_zicsr_zifencei -mabi=lp64 -mno-relax -I sw $(RV64_ASFLAGS) -o "$(@:.elf=.o)" "$(filter %.S,$^)"
 	$(CROSS)ld -m elf64lriscv --no-relax -T sw/link.ld -o "$@" "$(@:.elf=.o)"
 rv64-test: $(RV64_SIM) $(RV64_BASE_SIM) $(call stage_images,rv64_isa rv64_sv39) $(BUILD)/rv64_sv39-ref.elf
 	$(PYTHON) tests/rv64.py --build "$(BUILD)" --cached "$(RV64_SIM)" --uncached "$(RV64_BASE_SIM)" --nm "$(CROSS)nm"
-RV64_BOOT = $(PYTHON) tools/rtl_linux.py --xlen 64 --sim "$(RV64_SIM)" --images "$(RV64_IMAGES)" --cross "$(CROSS)"
+.PHONY: rv64-pipeline-baseline rv64-pipeline-test rv64-pipeline-linux-smoke rv64-pipeline-linux
+rv64-pipeline-baseline: $(RV64_SIM) $(call stage_images,rv64_pipeline_bench)
+	$(PYTHON) tests/pipeline.py --build "$(BUILD)" --output "$(BUILD)/rv64_core/pipeline-reference" \
+	    --reference "$(RV64_SIM)" --nm "$(CROSS)nm"
+rv64-pipeline-test: $(RV64_SIM) $(RV64_PIPE_SIM) $(call stage_images,rv64_isa rv64_sv39 rv64_pipeline_bench rv64_fetch_redirect)
+	$(PYTHON) tests/pipeline.py --build "$(BUILD)" --output "$(BUILD)/rv64_core/pipeline-tests" \
+	    --reference "$(RV64_SIM)" --pipeline "$(RV64_PIPE_SIM)" --nm "$(CROSS)nm"
+RV64_BOOT = $(PYTHON) tools/rtl_linux.py --xlen 64 --sim "$<" --images "$(RV64_IMAGES)" --cross "$(CROSS)"
 rv64-linux-images:
 	bash tools/build_rv64_linux.sh "$(RV64_IMAGES)" "$(BUILD)/rv64-downloads"
 rv64-qemu-smoke:
@@ -139,6 +153,10 @@ rv64-linux-smoke: $(RV64_SIM)
 	$(RV64_BOOT) --output "$(BUILD)/rv64_core/linux-shell" --smoke
 rv64-linux: $(RV64_SIM)
 	$(RV64_BOOT) --output "$(BUILD)/rv64_core/linux" --interactive
+rv64-pipeline-linux-smoke: $(RV64_PIPE_SIM)
+	$(RV64_BOOT) --output "$(BUILD)/rv64_core/pipeline/linux-shell" --smoke
+rv64-pipeline-linux: $(RV64_PIPE_SIM)
+	$(RV64_BOOT) --output "$(BUILD)/rv64_core/pipeline/linux" --interactive
 
 # Optional generic LUT4 baseline. Other hosts may set SV2V to an installed executable.
 $(BUILD)/tools/sv2v-Linux.zip:
@@ -158,10 +176,12 @@ synth-root-cache: private SYNTH_DIR := $(OBJ)/root3/synth
 synth-root-cache: private SET_CACHE := chparam -set MMU_POLICY 1 $(CORE_TOP);
 synth-tlb: private SYNTH_DIR := $(OBJ)/tlb2/synth
 synth-tlb: private SET_CACHE := chparam -set MMU_POLICY 2 $(CORE_TOP);
-.PHONY: synth-rv64
+.PHONY: synth-rv64 synth-rv64-pipeline
 synth-rv64: private SYNTH_DIR := $(BUILD)/rv64_core/tlb2/synth
 synth-rv64: private SET_CACHE := chparam -set XLEN 64 -set MMU_POLICY 2 $(CORE_TOP);
-synth synth-root-cache synth-tlb synth-rv64: $(if $(filter $(BUILD)/tools/sv2v,$(SV2V)),$(SV2V))
+synth-rv64-pipeline: private SYNTH_DIR := $(BUILD)/rv64_core/pipeline/synth
+synth-rv64-pipeline: private SET_CACHE := chparam -set XLEN 64 -set MMU_POLICY 2 -set PIPELINED 1 $(CORE_TOP);
+synth synth-root-cache synth-tlb synth-rv64 synth-rv64-pipeline: $(if $(filter $(BUILD)/tools/sv2v,$(SV2V)),$(SV2V))
 	mkdir -p "$(SYNTH_DIR)"
 	"$(SV2V)" $(CORE_RTL) > "$(SYNTH_DIR)/core.v"
 	cd "$(SYNTH_DIR)" && $(YOSYS) -Q -q -l yosys.log -p 'read_verilog core.v; $(SET_CACHE) synth -top $(CORE_TOP) -flatten -lut 4; tee -o area.json stat -json'

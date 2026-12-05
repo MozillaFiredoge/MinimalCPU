@@ -1,6 +1,7 @@
 #include "Vdut.h"
 #include "Vdut_cpu_types.h"
 #include "platform.hpp"
+#include <array>
 #include <charconv>
 #include <optional>
 #include <poll.h>
@@ -13,7 +14,7 @@ static_assert(unsigned(Origin::Data) == Vdut_cpu_types::DATA);
 static_assert(unsigned(Origin::PageTable) == Vdut_cpu_types::PAGE_TABLE);
 
 struct Options {
-    std::string image, stats, trace, bus_trace, traps, until_line;
+    std::string image, stats, trace, bus_trace, traps, until_line, timing;
     std::vector<std::pair<std::uint64_t, std::string>> loads;
     bool stop_on_trap = false, uart_stdin = false;
     std::uint64_t wait = 0, max_cycles = 100000;
@@ -33,7 +34,7 @@ static std::uint64_t number(std::string_view text) {
 static Options parse(int argc, char** argv) {
     if (argc < 2) throw std::invalid_argument(
         "usage: Vdut IMAGE [--wait N] [--max-cycles N] [--stats FILE] [--trace FILE] "
-        "[--bus-trace FILE] [--traps FILE] [--stop-on-trap] [--load ADDRESS FILE] "
+        "[--bus-trace FILE] [--timing FILE] [--traps FILE] [--stop-on-trap] [--load ADDRESS FILE] "
         "[--until-uart-line TEXT] [--uart-stdin]");
     Options opt;
     opt.image = argv[1];
@@ -48,6 +49,7 @@ static Options parse(int argc, char** argv) {
         else if (key == "--stats") opt.stats = value;
         else if (key == "--trace") opt.trace = value;
         else if (key == "--bus-trace") opt.bus_trace = value;
+        else if (key == "--timing") opt.timing = value;
         else if (key == "--traps") opt.traps = value;
         else if (key == "--until-uart-line") opt.until_line = value;
         else if (key == "--load" && i + 1 < argc) opt.loads.emplace_back(number(value), argv[++i]);
@@ -76,7 +78,12 @@ static int run(const Options& opt) {
         trace = output(opt.trace);
         trace << "order,pc,insn,next_pc,rd,wdata,branch,taken,store_addr,store_mask,store_data\n";
     }
-    std::ofstream bus_log, trap_log;
+    std::ofstream bus_log, trap_log, timing;
+    std::array<std::uint64_t, 3> stalls{};
+    if (!opt.timing.empty()) {
+        timing = output(opt.timing);
+        timing << "order,cycle,fetch,data_reads,data_writes,ptw_reads,ptw_writes,fetch_wait,data_wait,ptw_wait\n";
+    }
     if (!opt.bus_trace.empty()) {
         bus_log = output(opt.bus_trace);
         bus_log << "cycle,kind,addr,strobes,data,error\n";
@@ -140,6 +147,13 @@ static int run(const Options& opt) {
         }
         cpu.eval();
         counts.sample(cpu.bus_valid, cpu.bus_ready, req.kind, req.strobes != 0, cpu.retire_valid);
+        if (timing.is_open()) {
+            if (cpu.bus_valid && !cpu.bus_ready) ++stalls.at(unsigned(req.kind));
+            if (cpu.retire_valid)
+                timing << counts.retired << ',' << counts.cycles << ',' << counts.fetch << ','
+                       << counts.data_reads << ',' << counts.data_writes << ',' << counts.ptw_reads << ','
+                       << counts.ptw_writes << ',' << stalls[0] << ',' << stalls[1] << ',' << stalls[2] << '\n';
+        }
         if (bus_log.is_open() && cpu.bus_valid && cpu.bus_ready) {
             bus_log << std::dec << counts.cycles << ',' << unsigned(req.kind) << ',' << std::hex
                     << req.addr << ',' << req.strobes << ',' << (req.strobes ? req.wdata : cpu.bus_rdata)
@@ -171,6 +185,7 @@ static int run(const Options& opt) {
         stats.close();
     }
     if (trace.is_open()) trace.close();
+    if (timing.is_open()) timing.close();
     if (platform.passed || platform.console.matched) return 0;
     if (stopped) {
         std::cerr << "CPU fault at PC=0x" << std::hex << stopped->pc << " cause=0x" << stopped->cause

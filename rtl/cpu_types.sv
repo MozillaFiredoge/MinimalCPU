@@ -15,7 +15,7 @@ package cpu_types;
     typedef enum logic [1:0] { REG_A, PC_A, ZERO_A } source_a_t;
     typedef enum logic [2:0] { NO_MEM, LOAD, STORE, LR, SC, AMO } mem_op_t;
     typedef enum logic [3:0] {
-        ORDINARY, CSR, ECALL, EBREAK, MRET, SRET, WFI, SFENCE
+        ORDINARY, CSR, ECALL, EBREAK, MRET, SRET, WFI, SFENCE, FENCE_I
     } system_t;
     typedef enum logic [1:0] { USER = 0, SUPERVISOR = 1, MACHINE = 3 } priv_t;
 
