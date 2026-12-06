@@ -16,7 +16,7 @@ static_assert(unsigned(Origin::PageTable) == Vdut_cpu_types::PAGE_TABLE);
 struct Options {
     std::string image, stats, trace, bus_trace, traps, until_line, timing;
     std::vector<std::pair<std::uint64_t, std::string>> loads;
-    bool stop_on_trap = false, uart_stdin = false;
+    bool stop_on_trap = false, uart_stdin = false, full_bus_trace = false;
     std::uint64_t wait = 0, max_cycles = 100000;
 };
 
@@ -34,7 +34,7 @@ static std::uint64_t number(std::string_view text) {
 static Options parse(int argc, char** argv) {
     if (argc < 2) throw std::invalid_argument(
         "usage: Vdut IMAGE [--wait N] [--max-cycles N] [--stats FILE] [--trace FILE] "
-        "[--bus-trace FILE] [--timing FILE] [--traps FILE] [--stop-on-trap] [--load ADDRESS FILE] "
+        "[--bus-trace FILE | --bus-trace-full FILE] [--timing FILE] [--traps FILE] [--stop-on-trap] [--load ADDRESS FILE] "
         "[--until-uart-line TEXT] [--uart-stdin]");
     Options opt;
     opt.image = argv[1];
@@ -48,7 +48,10 @@ static Options parse(int argc, char** argv) {
         else if (key == "--max-cycles") opt.max_cycles = number(value);
         else if (key == "--stats") opt.stats = value;
         else if (key == "--trace") opt.trace = value;
-        else if (key == "--bus-trace") opt.bus_trace = value;
+        else if (key == "--bus-trace" || key == "--bus-trace-full") {
+            opt.bus_trace = value;
+            opt.full_bus_trace = key == "--bus-trace-full";
+        }
         else if (key == "--timing") opt.timing = value;
         else if (key == "--traps") opt.traps = value;
         else if (key == "--until-uart-line") opt.until_line = value;
@@ -86,7 +89,9 @@ static int run(const Options& opt) {
     }
     if (!opt.bus_trace.empty()) {
         bus_log = output(opt.bus_trace);
-        bus_log << "cycle,kind,addr,strobes,data,error\n";
+        bus_log << "cycle,kind,addr,strobes,data,error";
+        if (opt.full_bus_trace) bus_log << ",read_lanes,atomic";
+        bus_log << '\n';
     }
     if (!opt.traps.empty()) {
         trap_log = output(opt.traps);
@@ -157,7 +162,9 @@ static int run(const Options& opt) {
         if (bus_log.is_open() && cpu.bus_valid && cpu.bus_ready) {
             bus_log << std::dec << counts.cycles << ',' << unsigned(req.kind) << ',' << std::hex
                     << req.addr << ',' << req.strobes << ',' << (req.strobes ? req.wdata : cpu.bus_rdata)
-                    << ',' << unsigned(cpu.bus_error) << '\n';
+                    << ',' << unsigned(cpu.bus_error);
+            if (opt.full_bus_trace) bus_log << ',' << req.read_lanes << ',' << unsigned(req.atomic);
+            bus_log << '\n';
         }
         if (cpu.trap_valid && trap_log.is_open()) {
             trap_log << std::dec << counts.cycles << ',' << std::hex << cpu.retire_pc << ','

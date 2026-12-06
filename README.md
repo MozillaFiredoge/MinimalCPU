@@ -6,7 +6,7 @@ MinimalCPU 是一颗用 SystemVerilog 编写的 RISC-V 顺序核。同一套整�
 
 - **自研核在 Verilator 上运行裸机程序。** 已跑通整数乘除、原子指令、M/S/U 特权态和中断。U 态程序缺页时，S 态处理程序可以修复页表并返回原指令继续执行。
 - **自研 RV32 核在 Verilator 中启动到 Linux 早期串口。** `make rtl-linux-earlycon` 从复位运行 OpenSBI，进入 S 态 Linux，核对串口版本行及硬件页表读数。QEMU 提供可交互的 BusyBox shell 作软件参照。
-- **两版 RV64 核都能进入 BusyBox。** OpenSBI 从复位交给 S 态 Linux，内核使用 Sv39 建立地址空间，执行 U 态的 `/bin/sh`。可以在串口运行命令并读取 `/proc`。
+- **自研 RV64 核能进入 BusyBox。** OpenSBI 从复位交给 S 态 Linux，内核使用 Sv39 建立地址空间，执行 U 态的 `/bin/sh`。可以在串口运行命令并读取 `/proc`。
 
 ## 两级流水线能省多少拍？
 
@@ -23,6 +23,25 @@ MinimalCPU 是一颗用 SystemVerilog 编写的 RISC-V 顺序核。同一套整�
 前端最多暂存一条指令或取指错误。页尾分支用例在物理总线上观察到了错误路径的无效 PTE 读取和取指错误响应，两者都只在分支真正落入该页时触发异常。用例还核对长乘法与随后取指缺页的先后顺序、加载异常优先级、`FENCE.I` 后的改写指令，以及切换 `satp` 和执行 `SFENCE.VMA` 后的实际代码物理地址。[精确异常与代码重映射](sw/rv64_fetch_redirect.S)
 
 四个 RV64 镜像各跑两种核和两种等待设置，每个镜像的四次运行都核对完整提交序列、异常和物理数据事务。`build/rv64_core/pipeline-tests/comparison.json` 保存镜像及提交轨迹摘要、各窗口的 CPI、物理取指、改向和总线等待拍数。各用例目录保存 `retire.csv`、`bus.csv`、`traps.csv` 与 `timing.csv`。仿真器的 `--timing FILE` 在每次提交时记录累计周期和总线计数，可与提交序号直接对应。单跑旧核基线用 `make rv64-pipeline-baseline`。
+
+## 一个 8 字节取指缓冲能省多少次总线读？
+
+RV64 的物理总线一次返回两条 32 位指令。两级流水线默认关闭取指缓冲，设置顶层参数 `FETCH_BUFFER=1` 会保留最近一次成功取指的整块数据。每次取指仍须通过地址翻译和执行权限检查，之后用物理标签匹配，再用 `PA[2]` 选取指令。64 位数据、31 位标签和 1 位有效位共用 **96 位（12 字节）**，独立于 Sv39 TLB。复位、提交 `FENCE.I`、写 `satp` 或提交 `SFENCE.VMA` 都会清空有效位。平台只允许从 RAM 成功取指。[缓冲与总线仲裁](rtl/rv32_core.sv) · [物理内存模型](sim/platform.hpp)
+
+`make rv64-fetch-buffer-test` 对比同一条两级流水线关闭和开启缓冲的结果。所有数字均来自 Verilator 的物理总线和提交计数。窗口与上一节相同。
+
+| 每笔等待 | 固定窗口 | 物理取指（关 → 开） | 少取指 | 周期（关 → 开） | 少用拍数 |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 0 拍 | 连续整数加法 | 128 → 64 | 64 | 128 → 128 | 0 |
+| 0 拍 | 条件分支 | 383 → 255 | 128 | 383 → 383 | 0 |
+| 0 拍 | 加载后立即使用 | 128 → 64 | 64 | 192 → 192 | 0 |
+| 3 拍 | 连续整数加法 | 128 → 64 | 64 | 512 → 320 | 192 |
+| 3 拍 | 条件分支 | 383 → 254 | 129 | 1532 → 1145 | 387 |
+| 3 拍 | 加载后立即使用 | 128 → 64 | 64 | 768 → 576 | 192 |
+
+零等待时，命中和总线立即返回都在当拍交付指令。三拍等待时，每少一笔物理取指，这三组负载都省三拍。分支窗口按最后一条分支**提交**截止。零等待时对其后继指令的一笔取指已在当拍完成，三拍等待时这笔传输在窗口结束后完成，所以开启缓冲的两个窗口分别计到 255 和 254 次。两者都提交相同的 288 条指令，均有 95 次改向。[窗口与差分检查](tests/pipeline.py)
+
+五份镜像分别在多周期核、原流水线、带缓冲流水线上运行，两种等待设置共 30 次。每个镜像均核对完整提交轨迹，以及每次陷入的 EPC、原因、TVAL 和目标特权态。物理数据事务逐笔比较地址、读写字节掩码、数据、原子标志和错误响应。定向程序让 `FENCE.I` 与已改写的指令共享一个块，也让 `satp` 和 `SFENCE.VMA` 的后继指令留在原物理块，检查提交后是否重新取指。另一个跳转通过尚未缓存翻译的虚地址别名命中同一物理块，仍须走页表并写回 A 位。随后从 S 态降到 U 态，尝试执行缓冲中的指令会得到精确的取指缺页。逐笔 CSV 和汇总 `comparison.json` 位于 `build/rv64_core/fetch-buffer-tests/`。[定向程序](sw/rv64_fetch_buffer.S)
 
 ## 在 RV64 核上运行 Linux
 
@@ -44,7 +63,21 @@ make rv64-linux
 
 在零等待、两项 TLB 的一次实测中，多周期核从复位到首条 Linux 版本行用了 12,454,324 个周期，物理页表读 197 次。从复位到 shell 返回探针结果共 84,588,725 个周期，提交 34,589,660 条指令，物理页表读 1,342,158 次、写 5 次。shell 数据包含等待主机经串口送入命令的时间，会随输入时刻略有变化。
 
-`make rv64-pipeline-linux-smoke` 用同一套镜像在两级流水线上运行串口探针，约 5,021 万拍得到 `GUEST_OK riscv64 sv39`。日志与计数在 `build/rv64_core/pipeline/linux-shell/`。定时器中断和串口输入时刻会影响实际提交的指令数。启动流水线核的交互式 shell 用 `make rv64-pipeline-linux`。
+运行以下两条命令，可以在两种等待设置下分别从复位启动原流水线和带缓冲流水线，直到 BusyBox 返回 `GUEST_OK riscv64 sv39`。
+
+```sh
+make rv64-pipeline-linux-smoke rv64-fetch-buffer-linux-smoke
+make rv64-pipeline-linux-smoke rv64-fetch-buffer-linux-smoke WAIT=3
+```
+
+| 每笔等待 | 取指缓冲 | 到 shell 探针的周期 | 物理取指 | 提交指令 |
+| ---: | --- | ---: | ---: | ---: |
+| 0 拍 | 关 | 50,211,192 | 35,718,521 | 32,762,000 |
+| 0 拍 | 开 | 50,211,192 | 19,166,919 | 32,762,000 |
+| 3 拍 | 关 | 271,420,434 | 49,254,227 | 44,954,195 |
+| 3 拍 | 开 | 174,890,273 | 23,125,041 | 39,367,264 |
+
+零等待的这对样本少取指 16,551,602 次，到 shell 的周期相同。三拍等待的样本提前 96,530,161 拍返回探针。定时器中断和主机送入串口命令的时刻会影响实际执行路径，表中也列出了各自的提交指令数。日志和 `stats.json` 位于 `build/rv64_core/{pipeline,fetch-buffer}/` 下的 `linux-shell/` 或 `linux-shell-wait3/`。交互式串口使用 `make rv64-pipeline-linux` 或 `make rv64-fetch-buffer-linux`。
 
 ### Sv39 裸机对照
 
@@ -120,10 +153,12 @@ TLB 命中时按本次访问的特权态、SUM、MXR 和取指／读／写类型
 | 比较三种配置的页表流量、失效与架构轨迹 | `make mmu-compare` |
 | 启动交互式 Linux | `make qemu`，依次按 Ctrl+A、X 退出 |
 | 运行全套回归，包括 QEMU Linux 启动与 RTL 对照 | `make check` |
+| 比较两级流水线开关取指缓冲后的三组负载 | `make rv64-fetch-buffer-test` |
+| 比较两级流水线开关取指缓冲后的整核面积 | `make synth-rv64-pipeline synth-rv64-fetch-buffer` |
 | 比较 RV64 多周期核与流水线整核面积 | `make synth-rv64 synth-rv64-pipeline` |
 | 检查 RTL 或比较 RV32 面积 | `make lint` 或 `make synth synth-root-cache synth-tlb` |
 
-同一版 RTL 经 Yosys 0.33 映射得到以下整核面积。16 字节预算只统计跨翻译保留的状态，整核面积还包含遍历器、寄存器堆和观测端口。
+Yosys 0.33 将整核映射到通用四输入 LUT。表中两个 RV64 流水线配置从同一版源码综合，只有 `FETCH_BUFFER` 参数不同。
 
 | 配置 | 通用 LUT4 | 触发器 |
 | --- | ---: | ---: |
@@ -132,8 +167,9 @@ TLB 命中时按本次访问的特权态、SUM、MXR 和取指／读／写类型
 | RV32 两项统一 TLB | 7417 | 2046 |
 | RV64 多周期，两项统一 TLB | 13788 | 3624 |
 | RV64 两级流水线，两项统一 TLB | 14295 | 3723 |
+| RV64 两级流水线，两项统一 TLB + 8 字节取指缓冲 | 14400 | 3819 |
 
-同版源码中，流水线增加 507 个 LUT4 和 99 个触发器。相对上一版 `d91f1fc` 的 13,779 个 LUT4，增量为 516。各配置均超过项目关注的 5000 LUT4 参考线。平台 RAM、外设和总线流量计数在 C++ 中实现。Intel FPGA 的 LE/ALM 和实际最高频率需按目标器件测量。
+取指缓冲增加 **105 个 LUT4 和 96 个触发器**。原流水线相对表中的多周期核增加 507 个 LUT4 和 99 个触发器，相对历史版本 `d91f1fc` 的 13,779 个 LUT4 增加了 516 个。各配置均超过项目关注的 5000 LUT4 参考线。平台 RAM、外设和总线流量计数在 C++ 中实现。Intel FPGA 的 LE/ALM 和实际最高频率需按目标器件测量。
 
 <details>
 <summary>指令、特权态与缺页测试覆盖了什么？</summary>
@@ -152,7 +188,7 @@ TLB 命中时按本次访问的特权态、SUM、MXR 和取指／读／写类型
 | 文件 | 可以看到什么 |
 | --- | --- |
 | `uart.log`、`stats.json` | 串口输出、周期、提交数和各类物理访存次数 |
-| `bus.csv` | 每笔已完成传输的周期、物理地址、数据和错误位。`kind` 为 0、1、2 时分别表示取指、数据、页表 |
+| `bus.csv` | 每笔已完成传输的周期、物理地址、数据和错误位。`kind` 为 0、1、2 时分别表示取指、数据、页表。`--bus-trace-full FILE` 还会记录读字节掩码 `read_lanes` 和原子标志 `atomic` |
 | `retire.csv` | 按程序顺序提交的 PC、指令、寄存器写回、分支结果和存储的对齐虚地址 |
 | `traps.csv` | 异常或中断的周期、EPC、原因、TVAL 和目标特权态 |
 
@@ -171,7 +207,7 @@ TLB 命中时按本次访问的特权态、SUM、MXR 和取指／读／写类型
 
 `make stage2` 在 Verilator 上运行六个用例，也可用 `make isa-test` 或 `make priv-test` 单独检查指令或特权态。`make stage2-reference` 让 QEMU 和 RTL 运行相同的八份参考固件并核对串口输出。物理地址空洞与未对齐访问策略由本平台的专用用例检查。当前验证环境为 Ubuntu 24.04、Verilator 5.020 和 QEMU 8.2.2。
 
-可选的面积对照需要 `yosys`、`curl` 和 `unzip`。在 x86-64 Linux 上会下载并校验 sv2v 0.0.13，其他环境可用 `SV2V=/path/to/sv2v` 指定已有的前端。三个 RV32 综合目标在 `build/rv32_core/` 下分别生成 `synth/area.json`、`root3/synth/area.json`、`tlb2/synth/area.json`。RV64 报告位于 `build/rv64_core/tlb2/synth/area.json`。
+可选的面积对照需要 `yosys`、`curl` 和 `unzip`。在 x86-64 Linux 上会下载并校验 sv2v 0.0.13，其他环境可用 `SV2V=/path/to/sv2v` 指定已有的前端。三个 RV32 综合目标在 `build/rv32_core/` 下分别生成 `synth/area.json`、`root3/synth/area.json`、`tlb2/synth/area.json`。RV64 报告位于 `build/rv64_core/{tlb2,pipeline,fetch-buffer}/synth/area.json`。
 
 最初的 RV32I 核用相同流程测得 3502 个 LUT4 和 1060 个触发器。原有串口程序仍作为回归用例，在零等待和三拍等待下分别耗时 119、323 个周期，两次都提交 51 条指令。
 

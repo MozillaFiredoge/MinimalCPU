@@ -29,7 +29,10 @@ def main():
     goal.add_argument("--smoke", action="store_true", help="run a command through the guest shell")
     parser.add_argument("--timeout", type=int, default=300, help="shell probe wall-clock limit in seconds")
     parser.add_argument("--max-cycles", type=int, help="maximum simulated cycles (500M for automated boots)")
+    parser.add_argument("--wait", type=int, default=0, help="wait cycles per physical bus transaction")
     args = parser.parse_args()
+    if args.wait < 0:
+        parser.error("--wait must be nonnegative")
     images = args.images or args.cache
     if args.cache:
         if args.xlen != 32:
@@ -61,7 +64,7 @@ def main():
                     "-o", elf, obj], check=True)
     subprocess.run([args.cross + "objcopy", "-O", "binary", elf, entry], check=True)
     limit = args.max_cycles if args.max_cycles is not None else ((1 << 64) - 1 if args.interactive else 500_000_000)
-    command = [args.sim, entry, "--max-cycles", str(limit), "--stats", stats]
+    command = [args.sim, entry, "--max-cycles", str(limit), "--wait", str(args.wait), "--stats", stats]
     for address, path in ((FW, fw), (KERNEL, kernel), (INITRD, initrd), (DTB, dtb)):
         command += ["--load", hex(address), path]
     if args.interactive:

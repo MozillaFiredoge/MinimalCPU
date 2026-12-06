@@ -3,7 +3,8 @@ module rv32_core #(
     parameter bit ROOT_CACHE = 1'b0,
     parameter logic [1:0] MMU_POLICY = cpu_types::MMU_UNCACHED,
     parameter int XLEN = 32,
-    parameter bit PIPELINED = 1'b0
+    parameter bit PIPELINED = 1'b0,
+    parameter bit FETCH_BUFFER = 1'b0
 ) (
     input logic clk, reset, msip, mtip, meip, seip,
     input logic [63:0] time_value,
@@ -46,9 +47,9 @@ module rv32_core #(
     logic flow_taken, sum, mxr, sys_illegal, irq_valid, wake, muldiv_done;
     logic fetch_inflight, boundary_irq, translation_flush;
     logic fetch_port, data_port, fetch_demand, fetch_reply, fetch_bus_fault;
-    logic dispatch, fetch_fault, fetch_page_fault;
+    logic dispatch, fetch_fault, fetch_page_fault, fetch_buffer_hit;
     logic [XLEN-1:0] fetch_va;
-    logic [31:0] fetch_word, dispatch_insn;
+    logic [31:0] bus_fetch_word, fetch_word, dispatch_insn;
     logic request, translated, page_fault, walk_fault, walk_valid, walk_write, walk_finish;
     logic memory_write, sc_failed, reservation_valid, bad_alignment, actual_transfer;
 
@@ -71,9 +72,33 @@ module rv32_core #(
 
     assign boundary_irq = state == S_FETCH && !fetch_inflight && irq_valid;
     assign fetch_demand = state == S_FETCH && !boundary_irq;
-    assign fetch_bus_fault = walk_fault || (translated && bus_ready && bus_error);
-    assign fetch_reply = page_fault || walk_fault || (translated && bus_ready);
-    assign fetch_word = 32'(bus_rdata >> {pa[OFFSET-1:0], 3'b0});
+    assign fetch_bus_fault = walk_fault || (translated && !fetch_buffer_hit && bus_ready && bus_error);
+    assign fetch_reply = page_fault || walk_fault || fetch_buffer_hit || (translated && bus_ready);
+    assign bus_fetch_word = 32'(bus_rdata >> {pa[OFFSET-1:0], 3'b0});
+    if (FETCH_BUFFER) begin : g_fetch_buffer
+        if (!PIPELINED || XLEN != 64) begin : g_invalid_config
+            initial $fatal(1, "The fetch buffer requires the two-stage RV64 core");
+        end
+        logic valid;
+        logic [33:3] tag;
+        logic [63:0] beat;
+        // Sv39 must authorize every fetch, even if a virtual alias maps to this beat.
+        assign fetch_buffer_hit = fetch_port && translated && valid && tag == pa[33:3];
+        assign fetch_word = fetch_buffer_hit ? (pa[2] ? beat[63:32] : beat[31:0]) : bus_fetch_word;
+        always_ff @(posedge clk) begin
+            if (reset || translation_flush || (retire_valid && op.sys == FENCE_I))
+                valid <= 0;
+            // Only RAM accepts FETCH on this platform. Faults and PTW/data responses never fill.
+            else if (bus_valid && bus_ready && bus_kind == FETCH && !bus_error) begin
+                valid <= 1;
+                tag <= pa[33:3];
+                beat <= bus_rdata;
+            end
+        end
+    end else begin : g_no_fetch_buffer
+        assign fetch_buffer_hit = 0;
+        assign fetch_word = bus_fetch_word;
+    end
     if (PIPELINED) begin : g_pipeline
         if (XLEN != 64) begin : g_invalid_xlen
             initial $fatal(1, "The two-stage configuration requires RV64");
@@ -131,8 +156,8 @@ module rv32_core #(
     end
     assign sc_failed = data_port && op.mem == SC && translated &&
                        (!reservation_matches_size || reserved_word != pa[33:2]);
-    assign actual_transfer = (request && translated && !sc_failed) || state == S_AMO_WRITE;
-    assign walk_finish = request && (page_fault || walk_fault || sc_failed ||
+    assign actual_transfer = (request && translated && !fetch_buffer_hit && !sc_failed) || state == S_AMO_WRITE;
+    assign walk_finish = request && (page_fault || walk_fault || sc_failed || fetch_buffer_hit ||
                                      (translated && bus_ready));
 
     assign lane_shift = {result[OFFSET-1:0], 3'b0};

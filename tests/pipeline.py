@@ -1,4 +1,4 @@
-"""Measure fixed Sv39 windows and compare each architectural commit of the two hart configurations."""
+"""Compare RV64 retirement, traps and data transfers, and measure fixed Sv39 windows."""
 import argparse
 import hashlib
 import json
@@ -61,7 +61,50 @@ def audit_redirects(sym, commits, timing, bus, traps, pipelined):
     require(refetched(fence, fence + 4, sym["remapped"]), "SFENCE.VMA used the stale code frame")
 
 
-def windows(sym, commits, timing, pipelined, wait):
+def audit_fetch_buffer(sym, commits, timing, bus, traps, config):
+    cycles = {int(r["pc"], 16): int(t["cycle"]) for r, t in zip(commits, timing)}
+    fetches = [(int(r["cycle"]), int(r["addr"], 16), int(r["data"], 16)) for r in bus if r["kind"] == "0"]
+
+    # Each barrier occupies the low word. Both sides must read the same PA from the bus.
+    for before, after in (("code_fence", "patched"), ("write_satp", "after_satp"), ("fence_mapping", "after_sfence")):
+        addr = sym[before]
+        require(addr % 8 == 0 and sym[after] == addr + 4, f"{before}: guest beat layout")
+        require(any(a == addr and c <= cycles[addr] for c, a, _ in fetches) and
+                any(a == addr and cycles[addr] < c <= cycles[addr + 4] for c, a, _ in fetches),
+                f"{before}: upper word was not refetched after serialization")
+
+    fence = sym["code_fence"]
+    stores = [int(r["cycle"]) for r in bus if r["kind"] == "1" and int(r["addr"], 16) == fence
+              and r["strobes"] == "f0" and int(r["data"], 16) >> 32 == 0x00200493]
+    require(len(stores) == 1 and stores[0] < cycles[fence], "code patch must precede FENCE.I")
+    if config != "multicycle":
+        require(any(a == fence and c < stores[0] and d >> 32 == 0x00100493 for c, a, d in fetches),
+                "FENCE.I must exercise a prefetched stale upper word")
+    require(any(a == fence and cycles[fence] < c <= cycles[fence + 4] and d >> 32 == 0x00200493
+                for c, a, d in fetches), "post-FENCE.I fetch did not see the patch")
+
+    # A cold virtual alias needs a real PTW and A writeback, even with its physical beat resident.
+    alias_pc = sym["alias_after"] - sym["ALIAS_DELTA"]
+    jump = sym["alias_jump"]
+    pte = [r for r in bus if r["kind"] == "2" and int(r["addr"], 16) == sym["root"] + 8]
+    require([(r["strobes"], int(r["data"], 16)) for r in pte] ==
+            [("0", 0x2000000b), ("ff", 0x2000004b)], "incorrect A update on the cold alias")
+    walk_done = int(pte[1]["cycle"])
+    require(cycles[jump] < int(pte[0]["cycle"]) < walk_done < cycles[alias_pc], "alias walk ordering")
+    require(sum(a == jump and walk_done < c <= cycles[alias_pc] for c, a, _ in fetches) ==
+            int(config != "fetch_buffer"), "alias must reuse the resident physical beat only with the buffer")
+
+    # SRET drops privilege between the two halves of a resident supervisor-only beat.
+    denied = sym["user_denied"] - sym["ALIAS_DELTA"]
+    require(len(traps) == 1 and (traps[0]["target"], int(traps[0]["cause"], 16),
+            int(traps[0]["epc"], 16), int(traps[0]["tval"], 16)) == ("M", 12, denied, denied)
+            and denied not in cycles, "expected precise U-mode instruction page fault")
+    require(any(a == sym["drop_to_user"] and cycles[alias_pc] <= c <= cycles[denied - 4]
+                for c, a, _ in fetches) and not any(cycles[denied - 4] < c <= int(traps[0]["cycle"])
+                for c, _, _ in fetches), "denied upper word must fault before reaching the bus")
+
+
+def windows(sym, commits, timing, bus, pipelined, wait):
     result = {}
     pcs = [int(r["pc"], 16) for r in commits]
     for name, size in (("alu", 128), ("branch", 288), ("load_use", 128)):
@@ -71,6 +114,9 @@ def windows(sym, commits, timing, pipelined, wait):
         delta = {k: int(timing[last][k]) - int(timing[start][k]) for k in timing[last]}
         cycles = delta.pop("cycle")
         require(delta.pop("order") == size, f"{name}: commit/timing mismatch")
+        lo, hi = int(timing[start]["cycle"]), int(timing[last]["cycle"])
+        require(delta["fetch"] == sum(r["kind"] == "0" and lo < int(r["cycle"]) <= hi for r in bus),
+                f"{name}: fetch counter disagrees with physical transactions")
         gaps = [int(timing[i]["cycle"]) - int(timing[i - 1]["cycle"]) for i in range(start + 1, last + 1)]
         redirects = sum(int(r["next_pc"], 16) != int(r["pc"], 16) + 4 for r in commits[start + 1:last + 1])
         require(redirects == (95 if name == "branch" else 0), f"{name}: wrong branch path")
@@ -91,13 +137,14 @@ def run_case(args, name, configurations):
     sym = symbols(args.nm, image.with_suffix(".elf"))
     expected = None
     report = {"image_sha256": hashlib.sha256(image.read_bytes()).hexdigest()}
+    bus_trace = "--bus-trace-full" if args.fetch_buffer else "--bus-trace"
     for config, sim in configurations:
         report[config] = {}
         for wait in (0, 3):
             out = args.output / name / config / f"wait{wait}"
             out.mkdir(parents=True, exist_ok=True)
             guest([sim, image, "--wait", str(wait), "--max-cycles", "200000", "--trace", out / "retire.csv",
-                   "--bus-trace", out / "bus.csv", "--traps", out / "traps.csv", "--stats", out / "stats.json",
+                   bus_trace, out / "bus.csv", "--traps", out / "traps.csv", "--stats", out / "stats.json",
                    "--timing", out / "timing.csv"], out / "uart.log")
             commits, bus, traps, timing = (read_csv(out / f"{f}.csv") for f in ("retire", "bus", "traps", "timing"))
             stats = json.loads((out / "stats.json").read_text())
@@ -111,11 +158,29 @@ def run_case(args, name, configurations):
             print(f"{name} {config} wait={wait} PASS, {stats['retired']} commits")
             row = dict(stats=stats, retire_sha256=digest)
             if name == "rv64_pipeline_bench":
-                row["windows"] = windows(sym, commits, timing, config == "pipeline", wait)
+                row["windows"] = windows(sym, commits, timing, bus, config != "multicycle", wait)
             if name == "rv64_fetch_redirect":
-                audit_redirects(sym, commits, timing, bus, traps, config == "pipeline")
+                audit_redirects(sym, commits, timing, bus, traps, config != "multicycle")
+            if name == "rv64_fetch_buffer":
+                audit_fetch_buffer(sym, commits, timing, bus, traps, config)
             report[config][f"wait{wait}"] = row
     return report
+
+
+def buffer_savings(bench):
+    savings = {}
+    for wait, reference in bench["pipeline"].items():
+        savings[wait] = {}
+        for name, old in reference["windows"].items():
+            new = bench["fetch_buffer"][wait]["windows"][name]
+            delta = {key: old[key] - new[key] for key in ("fetch", "cycles")}
+            require(delta["fetch"] > 0 and (name == "branch" or delta["fetch"] == 64),
+                    f"{name}/{wait}: unexpected physical fetch savings {delta['fetch']}")
+            require(delta["cycles"] >= 0 and (wait != "wait3" or delta["cycles"] > 0),
+                    f"{name}/{wait}: unexpected cycle savings {delta['cycles']}")
+            savings[wait][name] = delta
+            print(f"  {wait} {name:8} saved {delta['fetch']} fetches and {delta['cycles']} cycles")
+    return savings
 
 
 def main():
@@ -123,6 +188,7 @@ def main():
     for key in ("build", "reference", "output"):
         parser.add_argument("--" + key, type=Path, required=True)
     parser.add_argument("--pipeline", type=Path, help="omit to capture the multicycle benchmark baseline")
+    parser.add_argument("--fetch-buffer", type=Path, help="also compare the pipeline with one buffered fetch beat")
     parser.add_argument("--nm", default="riscv64-unknown-elf-nm")
     args = parser.parse_args()
     configurations = [("multicycle", args.reference)]
@@ -130,7 +196,14 @@ def main():
     if args.pipeline:
         configurations.append(("pipeline", args.pipeline))
         cases += ["rv64_isa", "rv64_sv39", "rv64_fetch_redirect"]
+    if args.fetch_buffer:
+        if not args.pipeline:
+            parser.error("--fetch-buffer requires --pipeline for the unbuffered comparison")
+        configurations.append(("fetch_buffer", args.fetch_buffer))
+        cases.append("rv64_fetch_buffer")
     report = {case: run_case(args, case, configurations) for case in cases}
+    if args.fetch_buffer:
+        report["fetch_buffer_savings"] = buffer_savings(report["rv64_pipeline_bench"])
     (args.output / "comparison.json").write_text(json.dumps(report, indent=2) + "\n")
 
 
